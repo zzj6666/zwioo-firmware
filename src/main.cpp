@@ -4,6 +4,7 @@
 #include <ESP8266HTTPClient.h>
 #include <ESP8266WebServer.h>
 #include <WiFiClient.h>
+#include <WiFiClientSecure.h>
 #include <LittleFS.h>
 #include <Updater.h>
 #include <ArduinoJson.h>
@@ -13,7 +14,7 @@
 #include "secrets.h"
 #include "web_page.h"
 
-#define FW_VERSION "1.3.5"
+#define FW_VERSION "1.4.4"
 
 TFT_eSPI tft = TFT_eSPI();
 ESP8266WebServer server(80);
@@ -32,6 +33,7 @@ struct Config {
   char magpieKey[96];
   char adminPass[33];
   char clipUrl[96];
+  char clipKey[128];
   uint16_t clipRefreshSec;
 };
 
@@ -59,7 +61,8 @@ static void configDefaults(Config& c) {
   copyStr(c.magpieUrl, sizeof(c.magpieUrl), MAGPIE_URL);
   copyStr(c.magpieKey, sizeof(c.magpieKey), MAGPIE_KEY);
   c.adminPass[0] = 0;
-  copyStr(c.clipUrl, sizeof(c.clipUrl), "http://192.168.0.3:8790");
+  copyStr(c.clipUrl, sizeof(c.clipUrl), "https://your-cliproxy.example.com");
+  c.clipKey[0] = 0;
   c.clipRefreshSec = 300;
 }
 
@@ -78,6 +81,7 @@ static bool saveConfig() {
   doc["magpieKey"] = cfg.magpieKey;
   doc["adminPass"] = cfg.adminPass;
   doc["clipUrl"] = cfg.clipUrl;
+  doc["clipKey"] = cfg.clipKey;
   doc["clipRefreshSec"] = cfg.clipRefreshSec;
 
   File f = LittleFS.open("/config.tmp", "w");
@@ -110,9 +114,8 @@ static void loadConfig() {
   s = doc["magpieKey"].as<const char*>();  if (s && s[0]) copyStr(cfg.magpieKey, sizeof(cfg.magpieKey), s);
   s = doc["adminPass"].as<const char*>();  if (s) copyStr(cfg.adminPass, sizeof(cfg.adminPass), s);
   s = doc["clipUrl"].as<const char*>();    if (s && s[0]) copyStr(cfg.clipUrl, sizeof(cfg.clipUrl), s);
+  s = doc["clipKey"].as<const char*>();    if (s) copyStr(cfg.clipKey, sizeof(cfg.clipKey), s);
   if (doc["clipRefreshSec"].is<int>()) cfg.clipRefreshSec = constrain(doc["clipRefreshSec"].as<int>(), 60, 3600);
-  // Older firmware stored the management key on the device; remove it.
-  if (doc["clipKey"].as<const char*>() != nullptr) saveConfig();
 }
 
 // ---------------------------------------------------------------- display
@@ -750,7 +753,7 @@ static void fetchQuota() {
   }
 }
 
-// ---------------------------------------------------------------- cli proxy quota (NAS bridge)
+// ---------------------------------------------------------------- cli proxy quota (direct HTTPS)
 enum ClipError { CLIP_OK = 0, CLIP_NO_KEY, CLIP_NET, CLIP_AUTH, CLIP_DATA };
 
 struct ClipWindow {
@@ -767,7 +770,19 @@ struct ClipAccount {
   bool failed;
 };
 
+struct ClipCred {
+  char authIndex[96];
+  char accountId[64];
+  char name[20];
+  char plan[12];
+};
+
+static const char* CLIP_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
+static const char* CLIP_CODEX_UA = "codex-tui/0.149.1 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.149.1)";
+
 static ClipAccount g_clipAccounts[3];
+static ClipCred g_clipCredsTmp[3];
+static ClipAccount g_clipAccountsTmp[3];
 static uint8_t g_clipCount = 0;
 static bool g_clipValid = false;
 static uint8_t g_clipError = CLIP_NO_KEY;
@@ -779,8 +794,8 @@ static const char* clipErrorText() {
   switch (g_clipError) {
     case CLIP_OK: return "";
     case CLIP_NO_KEY: return "not configured";
-    case CLIP_NET: return "bridge offline";
-    case CLIP_AUTH: return "auth failed";
+    case CLIP_NET: return "network error";
+    case CLIP_AUTH: return "auth failed / IP banned";
     case CLIP_DATA: return "no codex quota";
     default: return "error";
   }
@@ -795,118 +810,333 @@ static uint8_t clipLowest(const ClipAccount& a) {
   return minPct;
 }
 
-static void fetchClip() {
-  String base = cfg.clipUrl;
-  while (base.endsWith("/")) base.remove(base.length() - 1);
-  if (!base.startsWith("http://") && !base.startsWith("https://")) {
-    g_clipError = CLIP_NET;
-    copyStr(g_clipErrMsg, sizeof(g_clipErrMsg), "bad bridge URL");
-    return;
+static void clipSetError(uint8_t err, const char* msg) {
+  g_clipError = err;
+  copyStr(g_clipErrMsg, sizeof(g_clipErrMsg), msg);
+  g_clipValid = false;
+  g_clipCount = 0;
+  g_clipLastEpoch = 0;
+}
+
+static bool asciiEqCI(const char* a, const char* b) {
+  if (!a || !b) return false;
+  while (*a && *b) {
+    char ca = *a++;
+    char cb = *b++;
+    if (ca >= 'A' && ca <= 'Z') ca += 32;
+    if (cb >= 'A' && cb <= 'Z') cb += 32;
+    if (ca != cb) return false;
+  }
+  return *a == 0 && *b == 0;
+}
+
+static void copyClipName(char* dst, size_t cap, const char* email) {
+  size_t n = 0;
+  if (email) {
+    for (const unsigned char* p = (const unsigned char*)email; *p && *p != '@' && n + 1 < cap && n < 18; ++p) {
+      if (*p < 32 || *p >= 0x80) break;
+      dst[n++] = (char)*p;
+    }
+  }
+  dst[n] = 0;
+  if (!n) copyStr(dst, cap, "codex");
+}
+
+static void copyVariantText(char* dst, size_t cap, JsonVariant v, const char* fallback) {
+  if (!v.isNull()) {
+    if (v.is<const char*>()) copyStr(dst, cap, v.as<const char*>());
+    else {
+      String tmp = v.as<String>();
+      copyStr(dst, cap, tmp.c_str());
+    }
+  } else {
+    copyStr(dst, cap, fallback ? fallback : "");
+  }
+}
+
+static bool clipHttpRequest(const String& url, bool isPost, const String& body,
+                            String& response, int& status) {
+  status = 0;
+  response = "";
+  if (!url.startsWith("http://") && !url.startsWith("https://")) return false;
+
+  WiFiClientSecure* secure = nullptr;
+  WiFiClient* client = nullptr;
+  if (url.startsWith("https://")) {
+    secure = new WiFiClientSecure();
+    if (!secure) return false;
+    secure->setInsecure();
+    secure->setBufferSizes(4096, 512);
+    secure->setTimeout(12000);
+    client = secure;
+  } else {
+    client = new WiFiClient();
+    if (!client) return false;
+    client->setTimeout(12000);
   }
 
-  String url = base + "/quota.json";
-  WiFiClient client;
-  HTTPClient http;
-  http.setTimeout(6000);
-  http.setUserAgent("ZWIOO-Clip/1.0");
-  if (!http.begin(client, url)) {
-    g_clipError = CLIP_NET;
-    copyStr(g_clipErrMsg, sizeof(g_clipErrMsg), "bridge offline");
-    return;
+  HTTPClient* http = new HTTPClient();
+  if (!http) {
+    delete secure;
+    delete client;
+    return false;
   }
-  int code = http.GET();
-  if (code != 200) {
-    http.end();
-    g_clipError = CLIP_NET;
-    snprintf(g_clipErrMsg, sizeof(g_clipErrMsg), "bridge HTTP %d", code);
-    Serial.printf("clip: bridge HTTP %d\n", code);
-    return;
+  http->setTimeout(12000);
+  http->setUserAgent("ZWIOO-Clip/2.0");
+  if (!http->begin(*client, url)) {
+    status = -1;
+    delete http;
+    if (secure) delete secure; else delete client;
+    return false;
   }
-  String body = http.getString();
-  http.end();
+  http->addHeader("Authorization", String("Bearer ") + cfg.clipKey);
+  if (isPost) http->addHeader("Content-Type", "application/json");
+  status = isPost ? http->POST(body) : http->GET();
+  bool ok = (status == 200);
+  if (ok) response = http->getString();
+  http->end();
+  client->stop();
+  delete http;
+  if (secure) delete secure; else delete client;
+  return ok;
+}
 
+static bool parseClipCredentials(const String& body, ClipCred* out, uint8_t& count) {
   JsonDocument filter;
-  filter["ok"] = true;
-  filter["error"] = true;
-  filter["updated"] = true;
-  filter["accounts"][0]["name"] = true;
-  filter["accounts"][0]["plan"] = true;
-  filter["accounts"][0]["failed"] = true;
-  filter["accounts"][0]["windows"][0]["label"] = true;
-  filter["accounts"][0]["windows"][0]["used"] = true;
-  filter["accounts"][0]["windows"][0]["remaining"] = true;
+  filter["files"][0]["provider"] = true;
+  filter["files"][0]["type"] = true;
+  filter["files"][0]["disabled"] = true;
+  filter["files"][0]["auth_index"] = true;
+  filter["files"][0]["email"] = true;
+  filter["files"][0]["name"] = true;
+  filter["files"][0]["plan_type"] = true;
+  filter["files"][0]["chatgpt_account_id"] = true;
+  filter["files"][0]["id_token"]["chatgpt_account_id"] = true;
+  filter["files"][0]["id_token"]["plan_type"] = true;
 
   JsonDocument doc;
-  if (deserializeJson(doc, body, DeserializationOption::Filter(filter))) {
-    g_clipError = CLIP_DATA;
-    copyStr(g_clipErrMsg, sizeof(g_clipErrMsg), "bad bridge json");
-    return;
-  }
+  if (deserializeJson(doc, body, DeserializationOption::Filter(filter))) return false;
 
-  const char* err = doc["error"].as<const char*>();
-  copyStr(g_clipErrMsg, sizeof(g_clipErrMsg), err ? err : "");
-
-  bool ok = doc["ok"] | false;
-  if (!ok) {
-    g_clipValid = false;
-    g_clipCount = 0;
-    if (err && strstr(err, "not configured")) g_clipError = CLIP_NO_KEY;
-    else if (err && strstr(err, "auth")) g_clipError = CLIP_AUTH;
-    else if (err && strstr(err, "no codex")) g_clipError = CLIP_DATA;
-    else g_clipError = CLIP_NET;
-    return;
-  }
-
-  ClipAccount tmp[3];
-  memset(tmp, 0, sizeof(tmp));
-  uint8_t count = 0;
-  for (JsonObject a : doc["accounts"].as<JsonArray>()) {
+  count = 0;
+  for (JsonObject f : doc["files"].as<JsonArray>()) {
     if (count >= 3) break;
-    ClipAccount& ca = tmp[count];
-    copyAscii(ca.name, sizeof(ca.name), a["name"] | "", "codex");
-    copyAscii(ca.plan, sizeof(ca.plan), a["plan"] | "", "");
-    ca.failed = a["failed"] | false;
-    ca.windowCount = 0;
-    for (JsonObject w : a["windows"].as<JsonArray>()) {
-      if (ca.windowCount >= 2) break;
-      ClipWindow& cw = ca.windows[ca.windowCount];
-      copyAscii(cw.label, sizeof(cw.label), w["label"] | "", "quota");
-      int used = w["used"] | 0;
-      int rem = w["remaining"] | 100;
-      cw.used = (uint8_t)constrain(used, 0, 100);
-      cw.remaining = (uint8_t)constrain(rem, 0, 100);
-      ca.windowCount++;
+    const char* provider = f["provider"] | "";
+    if (!provider[0]) provider = f["type"] | "";
+    if (!asciiEqCI(provider, "codex")) continue;
+    if (f["disabled"] | false) continue;
+
+    ClipCred& c = out[count];
+    memset(&c, 0, sizeof(c));
+    copyVariantText(c.authIndex, sizeof(c.authIndex), f["auth_index"], "");
+    if (!c.authIndex[0]) continue;
+
+    const char* accountId = f["chatgpt_account_id"] | "";
+    const char* plan = f["plan_type"] | "";
+    if (f["id_token"].is<JsonObject>()) {
+      JsonObject idt = f["id_token"].as<JsonObject>();
+      const char* v = idt["chatgpt_account_id"] | "";
+      if (v[0]) accountId = v;
+      v = idt["plan_type"] | "";
+      if (v[0]) plan = v;
     }
-    if (ca.windowCount == 0) ca.failed = true;
+    copyStr(c.accountId, sizeof(c.accountId), accountId);
+    copyStr(c.plan, sizeof(c.plan), plan);
+
+    const char* email = f["email"] | "";
+    if (!email[0]) email = f["name"] | "";
+    copyClipName(c.name, sizeof(c.name), email);
     count++;
   }
+  return true;
+}
 
-  for (int i = 1; i < count; i++) {
-    ClipAccount key = tmp[i];
+static void clipAddWindow(JsonVariant w, const char* defaultLabel, ClipAccount& a) {
+  if (a.windowCount >= 2 || !w.is<JsonObject>()) return;
+  JsonVariant usedRaw = w["used_percent"];
+  if (usedRaw.isNull()) usedRaw = w["usedPercent"];
+  if (usedRaw.isNull()) return;
+
+  int used = (int)lroundf(usedRaw.as<float>());
+  used = constrain(used, 0, 100);
+  long secs = w["limit_window_seconds"] | 0;
+  if (!secs) secs = w["limitWindowSeconds"] | 0;
+
+  const char* label = defaultLabel;
+  if (secs >= 15000 && secs <= 20000) label = "5h";
+  else if (secs >= 500000 && secs < 2500000) label = "7d";
+  else if (secs >= 2500000) label = "30d";
+
+  ClipWindow& cw = a.windows[a.windowCount];
+  copyStr(cw.label, sizeof(cw.label), label);
+  cw.used = (uint8_t)used;
+  cw.remaining = (uint8_t)(100 - used);
+  a.windowCount++;
+}
+
+static bool parseClipUsage(const String& body, const char* fallbackPlan, ClipAccount& a) {
+  JsonDocument filter;
+  filter["rate_limit"]["primary_window"]["used_percent"] = true;
+  filter["rate_limit"]["primary_window"]["usedPercent"] = true;
+  filter["rate_limit"]["primary_window"]["limit_window_seconds"] = true;
+  filter["rate_limit"]["primary_window"]["limitWindowSeconds"] = true;
+  filter["rate_limit"]["secondary_window"]["used_percent"] = true;
+  filter["rate_limit"]["secondary_window"]["usedPercent"] = true;
+  filter["rate_limit"]["secondary_window"]["limit_window_seconds"] = true;
+  filter["rate_limit"]["secondary_window"]["limitWindowSeconds"] = true;
+  filter["rateLimit"]["primaryWindow"]["usedPercent"] = true;
+  filter["rateLimit"]["primaryWindow"]["limitWindowSeconds"] = true;
+  filter["rateLimit"]["secondaryWindow"]["usedPercent"] = true;
+  filter["rateLimit"]["secondaryWindow"]["limitWindowSeconds"] = true;
+  filter["plan_type"] = true;
+  filter["planType"] = true;
+
+  JsonDocument doc;
+  if (deserializeJson(doc, body, DeserializationOption::Filter(filter))) return false;
+
+  JsonVariant rate = doc["rate_limit"];
+  if (!rate.is<JsonObject>()) rate = doc["rateLimit"];
+  if (rate.is<JsonObject>()) {
+    JsonVariant w = rate["primary_window"];
+    if (!w.is<JsonObject>()) w = rate["primaryWindow"];
+    clipAddWindow(w, "5h", a);
+    w = rate["secondary_window"];
+    if (!w.is<JsonObject>()) w = rate["secondaryWindow"];
+    clipAddWindow(w, "7d", a);
+  }
+
+  const char* plan = doc["plan_type"] | "";
+  if (!plan[0]) plan = doc["planType"] | "";
+  if (!plan[0]) plan = fallbackPlan ? fallbackPlan : "";
+  copyAscii(a.plan, sizeof(a.plan), plan, "");
+  return a.windowCount > 0;
+}
+
+static void fetchClip() {
+  String base = cfg.clipUrl;
+  base.trim();
+  while (base.endsWith("/")) base.remove(base.length() - 1);
+  if (!base.startsWith("http://") && !base.startsWith("https://")) {
+    clipSetError(CLIP_NET, "bad api URL");
+    return;
+  }
+  if (!cfg.clipKey[0]) {
+    clipSetError(CLIP_NO_KEY, "not configured");
+    return;
+  }
+
+  String response;
+  int status = 0;
+  if (!clipHttpRequest(base + "/v8/management/credentials", false, "", response, status)) {
+    if (status == 401 || status == 403) {
+      clipSetError(CLIP_AUTH, "auth failed / IP banned");
+    } else {
+      char msg[40];
+      if (status > 0) snprintf(msg, sizeof(msg), "credentials HTTP %d", status);
+      else snprintf(msg, sizeof(msg), "network error %d", status);
+      clipSetError(CLIP_NET, msg);
+    }
+    return;
+  }
+
+  ClipCred* creds = g_clipCredsTmp;
+  uint8_t ccount = 0;
+  if (!parseClipCredentials(response, creds, ccount)) {
+    clipSetError(CLIP_DATA, "bad credentials json");
+    return;
+  }
+  response = String();
+  if (ccount == 0) {
+    clipSetError(CLIP_DATA, "no codex quota");
+    return;
+  }
+
+  ClipAccount* accounts = g_clipAccountsTmp;
+  memset(accounts, 0, sizeof(ClipAccount) * 3);
+  uint8_t acount = 0;
+  bool authFailed = false;
+
+  for (uint8_t i = 0; i < ccount; i++) {
+    String payload;
+    {
+      JsonDocument req;
+      req["auth_index"] = creds[i].authIndex;
+      req["method"] = "GET";
+      req["url"] = CLIP_USAGE_URL;
+      JsonObject h = req["header"].to<JsonObject>();
+      h["Authorization"] = "Bearer $TOKEN$";
+      h["Content-Type"] = "application/json";
+      h["User-Agent"] = CLIP_CODEX_UA;
+      if (creds[i].accountId[0]) h["Chatgpt-Account-Id"] = creds[i].accountId;
+      serializeJson(req, payload);
+    }
+
+    String resp2;
+    int st2 = 0;
+    bool ok2 = clipHttpRequest(base + "/v8/management/requests/api-call", true, payload, resp2, st2);
+    payload = String();
+
+    ClipAccount& a = accounts[acount++];
+    memset(&a, 0, sizeof(a));
+    copyStr(a.name, sizeof(a.name), creds[i].name);
+    copyStr(a.plan, sizeof(a.plan), creds[i].plan);
+    a.failed = true;
+    if (st2 == 401 || st2 == 403) {
+      authFailed = true;
+      continue;
+    }
+    if (!ok2 || st2 != 200) continue;
+
+    {
+      JsonDocument filter;
+      filter["status_code"] = true;
+      filter["body"] = true;
+      JsonDocument outer;
+      if (deserializeJson(outer, resp2, DeserializationOption::Filter(filter))) continue;
+      resp2 = String();
+      int upstream = outer["status_code"] | 0;
+      if (upstream != 200) continue;
+      const char* raw = outer["body"] | "";
+      String inner(raw);
+      outer.clear();
+      if (!parseClipUsage(inner, creds[i].plan, a)) {
+        a.windowCount = 0;
+        continue;
+      }
+      a.failed = false;
+    }
+  }
+
+  for (int i = 1; i < acount; i++) {
+    ClipAccount key = accounts[i];
     int j = i - 1;
     while (j >= 0) {
-      int a1 = tmp[j].failed ? 1000 : clipLowest(tmp[j]);
+      int a1 = accounts[j].failed ? 1000 : clipLowest(accounts[j]);
       int a2 = key.failed ? 1000 : clipLowest(key);
       if (a1 <= a2) break;
-      tmp[j + 1] = tmp[j];
+      accounts[j + 1] = accounts[j];
       j--;
     }
-    tmp[j + 1] = key;
+    accounts[j + 1] = key;
   }
 
-  memcpy(g_clipAccounts, tmp, sizeof(ClipAccount) * count);
-  g_clipCount = count;
-  g_clipValid = count > 0;
-  g_clipError = g_clipValid ? CLIP_OK : CLIP_DATA;
-  if (!g_clipValid && !g_clipErrMsg[0]) copyStr(g_clipErrMsg, sizeof(g_clipErrMsg), "no codex quota");
-
-  time_t upd = (time_t)(doc["updated"] | 0);
-  if (upd > 1600000000) g_clipLastEpoch = upd;
-  else {
-    time_t now = time(nullptr);
-    g_clipLastEpoch = now > 1600000000 ? now : 0;
+  bool ok = false;
+  for (uint8_t i = 0; i < acount; i++) {
+    if (!accounts[i].failed && accounts[i].windowCount > 0) { ok = true; break; }
   }
-  Serial.printf("clip: %u accounts, ok=%d\n", (unsigned)count, g_clipValid ? 1 : 0);
+  if (!ok) {
+    if (authFailed) clipSetError(CLIP_AUTH, "auth failed / IP banned");
+    else clipSetError(CLIP_DATA, "no codex quota");
+    return;
+  }
+
+  memcpy(g_clipAccounts, accounts, sizeof(ClipAccount) * acount);
+  g_clipCount = acount;
+  g_clipValid = true;
+  g_clipError = CLIP_OK;
+  g_clipErrMsg[0] = 0;
+  time_t now = time(nullptr);
+  g_clipLastEpoch = now > 1600000000 ? now : 0;
+  Serial.printf("clip: %u accounts, ok=1\n", (unsigned)acount);
 }
 
 static uint16_t clipStatusColor() {
@@ -918,7 +1148,7 @@ static uint16_t clipStatusColor() {
 static const char* clipShortError() {
   switch (g_clipError) {
     case CLIP_NO_KEY: return "SET MANAGEMENT KEY";
-    case CLIP_NET:    return "BRIDGE OFFLINE";
+    case CLIP_NET:    return "CLI PROXY OFFLINE";
     case CLIP_AUTH:   return "AUTH FAILED";
     case CLIP_DATA:   return "NO QUOTA DATA";
     default:          return "WAITING";
@@ -1120,9 +1350,9 @@ static void drawClipEmpty() {
   tft.setTextColor(C_TEXT, C_BG);
   tft.drawString(title, 120, 170, 2);
 
-  const char* msg = "SYNCING FROM NAS BRIDGE";
-  if (g_clipError == CLIP_NO_KEY) msg = "SET MANAGEMENT KEY ON NAS";
-  else if (g_clipError == CLIP_NET) msg = "BRIDGE OFFLINE - CHECK NAS";
+  const char* msg = "LOADING FROM CLI PROXY";
+  if (g_clipError == CLIP_NO_KEY) msg = "SET MANAGEMENT KEY IN CONSOLE";
+  else if (g_clipError == CLIP_NET) msg = "CLIPROXYAPI UNREACHABLE";
   else if (g_clipError == CLIP_AUTH) msg = "AUTH FAILED / IP BANNED";
   else if (g_clipError == CLIP_DATA) msg = "NO CODEX QUOTA DATA";
   tft.setTextColor(C_MUTED, C_BG);
@@ -1232,6 +1462,7 @@ static void handleStatus() {
 
   JsonObject c = doc["clip"].to<JsonObject>();
   c["configured"] = cfg.clipUrl[0] != 0;
+  c["keySet"] = cfg.clipKey[0] != 0;
   c["ok"] = g_clipValid;
   c["error"] = clipErrorText();
   c["age"] = (g_clipLastEpoch > 0 && time(nullptr) > 1600000000)
@@ -1294,6 +1525,7 @@ static void handleGetConfig() {
   doc["keySet"] = cfg.magpieKey[0] != 0;
   doc["adminSet"] = cfg.adminPass[0] != 0;
   doc["clipUrl"] = cfg.clipUrl;
+  doc["clipKeySet"] = cfg.clipKey[0] != 0;
   doc["clipRefreshSec"] = cfg.clipRefreshSec;
   String out;
   serializeJson(doc, out);
@@ -1360,6 +1592,15 @@ static void handlePostConfig() {
     copyStr(cfg.clipUrl, sizeof(cfg.clipUrl), curl);
     clipChanged = true;
   }
+  const char* ckey = doc["clipKey"].as<const char*>();
+  if (ckey && ckey[0] && strcmp(ckey, cfg.clipKey) != 0) {
+    copyStr(cfg.clipKey, sizeof(cfg.clipKey), ckey);
+    clipChanged = true;
+  }
+  if (doc["clearClipKey"] | false) {
+    if (cfg.clipKey[0]) clipChanged = true;
+    cfg.clipKey[0] = 0;
+  }
   if (doc["clipRefreshSec"].is<int>())
     cfg.clipRefreshSec = constrain(doc["clipRefreshSec"].as<int>(), 60, 3600);
 
@@ -1373,6 +1614,7 @@ static void handlePostConfig() {
     g_clipValid = false;
     g_clipCount = 0;
     g_clipError = CLIP_OK;
+    g_clipErrMsg[0] = 0;
     if (g_active && strcmp(g_active->id, "clip") == 0) renderClipScreen();
   }
   if (wifiChanged) g_wifiReconnectAt = millis() + 400;
@@ -1497,18 +1739,19 @@ static void servicesTick() {
 
   if (WiFi.status() == WL_CONNECTED && (int32_t)(ms - g_clipNextMs) >= 0) {
     bool onClip = (g_screen == SCREEN_PLUGIN && g_active && strcmp(g_active->id, "clip") == 0);
-    ClipAccount oldAcc[3];
+    static ClipAccount oldAcc[3];
     uint8_t oldCount = g_clipCount;
     bool oldValid = g_clipValid;
     uint8_t oldError = g_clipError;
-    char oldMsg[40];
+    static char oldMsg[40];
     time_t oldEpoch = g_clipLastEpoch;
     if (onClip) {
       memcpy(oldAcc, g_clipAccounts, sizeof(oldAcc));
       memcpy(oldMsg, g_clipErrMsg, sizeof(oldMsg));
     }
     fetchClip();
-    uint32_t waitMs = g_clipValid ? (uint32_t)cfg.clipRefreshSec * 1000UL : 30000UL;
+    uint32_t waitMs = g_clipValid ? (uint32_t)cfg.clipRefreshSec * 1000UL
+                                  : (g_clipError == CLIP_AUTH ? 1800000UL : 30000UL);
     g_clipNextMs = ms + waitMs;
     if (onClip) {
       bool changed = oldValid != g_clipValid || oldCount != g_clipCount ||
@@ -1554,8 +1797,8 @@ void setup() {
 
   configDefaults(cfg);
   loadConfig();
-  if (!String(cfg.clipUrl).startsWith("http://")) {
-    copyStr(cfg.clipUrl, sizeof(cfg.clipUrl), "http://192.168.0.3:8790");
+  if (!String(cfg.clipUrl).startsWith("http://") && !String(cfg.clipUrl).startsWith("https://")) {
+    copyStr(cfg.clipUrl, sizeof(cfg.clipUrl), "https://your-cliproxy.example.com");
     saveConfig();
   }
   if (!findPlugin(cfg.plugin)) {

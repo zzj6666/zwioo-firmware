@@ -10,7 +10,7 @@ ZWIOO 是给 240×240 小电视（ESP8266EX + ST7789）做的自定义固件，�
 - 网页控制台（`http://<设备IP>/`）：
   - 显示插件切换
   - 亮度拖动预览、夜间模式（起止时间 + 夜间亮度）
-  - WiFi、magpie、管理密码、CLI Proxy 桥接地址配置
+  - WiFi、magpie、管理密码、CLIProxyAPI 地址与 Management Key 配置
   - 固件 OTA 升级、重启、恢复默认
 - 配置保存在 LittleFS `/config.json`，重启和 OTA 不会丢失
 - WiFi 连接失败 20 秒后自动开启配置热点 `ZWIOO-Setup`（`192.168.4.1`，无密码）
@@ -39,8 +39,7 @@ include/web_page.h            ZWIOO 控制台网页（PROGMEM）
 include/fubotv_setup.h        TFT_eSPI / ST7789 引脚配置
 include/secrets.example.h     本地密钥模板
 platformio.ini                PlatformIO 工程配置
-bridge/bridge.py              CLI Proxy 额度 NAS 桥接服务
-bridge/cliproxy-quota.service systemd 服务配置
+bridge/                       旧版 NAS 桥接方案（当前固件已无需使用）
 ```
 
 ## 编译与烧录
@@ -86,47 +85,37 @@ bridge/cliproxy-quota.service systemd 服务配置
 - **网络**：WiFi 和管理密码
 - **系统**：设备信息、OTA、重启 / 恢复默认
 
-## CLI Proxy 额度桥接服务
+## CLI Proxy 额度（设备直连）
 
-ESP8266 直接做 HTTPS 握手很慢，容易触发看门狗，所以 CLI Proxy 额度由 NAS 上的桥接服务读取，设备只通过局域网 HTTP 获取：
+固件直接通过 HTTPS 请求 CLIProxyAPI 的 v8 management API，不再需要 NAS 桥接服务：
 
 ```
-浏览器 / 设备 → http://<NAS-IP>:8790 → CLIProxyAPI (HTTPS)
+设备 → https://<CLIProxyAPI 地址>/v8/management/credentials
+     → https://<CLIProxyAPI 地址>/v8/management/requests/api-call
 ```
 
-### 部署
+读取流程：
+
+1. `GET /v8/management/credentials` 列出 Codex / ChatGPT 账号凭证（最多取 3 个）
+2. 对每个账号 `POST /v8/management/requests/api-call` 请求 `https://chatgpt.com/backend-api/wham/usage`
+3. 解析 `5h` / `7d` 剩余额度并显示在设备屏幕上
+
+配置方式：打开 ZWIOO 控制台的「额度」页面，在 **CLI PROXY（CODEX）** 卡片中填写：
+
+- **CLIProxyAPI 地址**：例如 `https://your-cliproxy.example.com`
+- **Management Key**：CLIProxyAPI 的 Management Key
+- **刷新间隔（秒）**：默认 300 秒
+
+Management Key 直接保存在设备 LittleFS 的 `/config.json` 中，只通过 HTTPS 发往配置的 CLIProxyAPI 地址。遇到 401/403 会退避 30 分钟，避免反复触发 IP 封禁。
+
+`bridge/` 目录是旧版 NAS 桥接服务，当前固件已经不需要它；如之前部署过 `cliproxy-quota` systemd 服务，可以执行：
 
 ```bash
-mkdir -p /root/cliproxy-quota
-cp bridge/bridge.py /root/cliproxy-quota/bridge.py
-cp bridge/cliproxy-quota.service /etc/systemd/system/
-
-systemctl daemon-reload
-systemctl enable --now cliproxy-quota
+systemctl disable --now cliproxy-quota
 ```
-
-然后打开 `http://<NAS-IP>:8790/`：
-
-1. 填写 CLIProxyAPI 地址（例如 `https://your-cliproxy.example.com`）
-2. 填写 Management Key
-3. 点击「保存并测试」
-
-Management Key 只保存在 NAS 的 `/root/cliproxy-quota/config.json`（权限 600），不会下发给设备。
-
-最后在 ZWIOO 控制台的「额度」页面把 CLI Proxy 桥接服务地址设为 `http://<NAS-IP>:8790`。桥接服务会读取 CLIProxyAPI v8 management API，最多显示 3 个 Codex 账号的 5h / 周额度。
-
-桥接服务接口：
-
-| 路径 | 方法 | 说明 |
-| --- | --- | --- |
-| `/` | GET | 桥接服务管理页 |
-| `/status` | GET | 当前状态与额度（含账号信息） |
-| `/quota.json` | GET | 设备使用的精简额度数据 |
-| `/config` | POST | 更新 API 地址 / Management Key |
-| `/refresh` | POST | 立即刷新 |
 
 ## 注意
 
-- 不要提交 `include/secrets.h`、`bridge/config.json` 或任何真实密钥。
-- 桥接服务遇到 401/403 会退避 30 分钟，避免反复触发 CLIProxyAPI 的 IP 封禁。
+- 不要提交 `include/secrets.h`、`cliproxy-quota/`、`bridge/config.json` 或任何真实密钥。
+- 设备直连 CLIProxyAPI 遇到 401/403 会退避 30 分钟，避免反复触发 IP 封禁。
 - 修改 WiFi 后设备会断开重连；连不上会自动开启 `ZWIOO-Setup` 热点。

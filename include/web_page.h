@@ -168,14 +168,15 @@ footer{color:var(--muted);font-size:11px;text-align:center;margin-top:20px}
     <div class=card-head><h2>CLI PROXY（CODEX）</h2><button class="ghost sm" data-act=clipRefresh>立即刷新</button></div>
     <div id=clipFull></div>
     <hr class=sep>
-    <label>桥接服务地址</label>
-    <input id=clipUrl placeholder="http://192.168.0.3:8790">
-    <div class=grid2>
-      <div><label>刷新间隔（秒）</label><input type=number id=clipRefreshSec min=60 max=3600></div>
-      <div><label>密钥管理</label><button class="ghost" id=clipOpen style="width:100%">打开管理页</button></div>
+    <label>CLIProxyAPI 地址</label>
+    <input id=clipUrl placeholder="https://your-cliproxy.example.com">
+    <label>Management Key</label>
+    <input id=clipKey type=password placeholder="management key" autocomplete=new-password>
+    <div class=grid2 style="margin-top:10px">
+      <div><label style="margin-top:0">刷新间隔（秒）</label><input type=number id=clipRefreshSec min=60 max=3600></div>
     </div>
     <div class=actions><button class=primary id=saveClip>保存 CLI Proxy 设置</button></div>
-    <div class=hint>Management Key 只保存在 NAS 的桥接服务里，设备不保存密钥。</div>
+    <div class=hint>设备直接通过 HTTPS 请求 CLIProxyAPI，Management Key 保存在设备本地配置中。</div>
   </div>
 </section>
 
@@ -257,9 +258,15 @@ function magpieH(q,mini){
   `).join('') + stamp(`读取于 ${esc(q.last||'—')}${q.age>=0?' · '+q.age+' 秒前':''}`);
 }
 function clipH(c,mini){
-  if(!c||!c.configured)return '<div class=empty>未配置桥接服务</div>';
+  if(!c||!c.configured)return '<div class=empty>未配置 CLIProxyAPI</div>';
   if(!c.ok||!c.accounts||!c.accounts.length){
-    const msg=c.error==='not configured'?'等待在 NAS 管理页填写 Management Key':(c.error||'等待数据');
+    const em=c.error||'';
+    let msg='等待数据';
+    if(em==='not configured')msg='请填写 Management Key';
+    else if(em.startsWith('auth'))msg='认证失败 / IP 被封禁';
+    else if(em.startsWith('no codex'))msg='没有 Codex 额度数据';
+    else if(em.includes('network')||em.includes('credentials HTTP')||em.startsWith('bad api'))msg='网络错误，检查 API 地址';
+    else if(em)msg=em;
     return `<div class=empty>${esc(msg)}</div>`;
   }
   return c.accounts.map(a=>{
@@ -338,6 +345,8 @@ async function loadConfig(){
   $('#magpieKey').placeholder=c.keySet?'已设置，留空不改':'sk-...';
   $('#adminPass').placeholder=c.adminSet?'已设置，留空不改':'不设置则局域网免密';
   $('#clipUrl').value=c.clipUrl||'';
+  $('#clipKey').value='';
+  $('#clipKey').placeholder=c.clipKeySet?'已设置，留空不改':'management key';
   $('#clipRefreshSec').value=c.clipRefreshSec||300;
   updateLabels();
 }
@@ -373,7 +382,15 @@ $('#saveMagpie').onclick=async()=>{
 };
 
 $('#saveClip').onclick=async()=>{
-  await saveFields({clipUrl:$('#clipUrl').value.trim()||'http://192.168.0.3:8790',clipRefreshSec:+$('#clipRefreshSec').value},'CLI Proxy 设置已保存');
+  const url=$('#clipUrl').value.trim();
+  if(!url)return toast('请填写 CLIProxyAPI 地址');
+  const body={clipUrl:url,clipRefreshSec:+$('#clipRefreshSec').value};
+  const k=$('#clipKey').value.trim(); if(k)body.clipKey=k;
+  const r=await saveFields(body,'CLI Proxy 设置已保存');
+  if(r){
+    $('#clipKey').value='';
+    if(k)$('#clipKey').placeholder='已设置，留空不改';
+  }
 };
 
 $('#saveNetwork').onclick=async()=>{
@@ -404,11 +421,6 @@ $$('[data-act=refresh]').forEach(b=>b.onclick=async()=>{
 $$('[data-act=clipRefresh]').forEach(b=>b.onclick=async()=>{
   try{await post('/api/clip/refresh');toast('已请求刷新 CLI Proxy 额度');setTimeout(()=>loadStatus().catch(()=>{}),2000);}catch(e){toast(e.message);}
 });
-$('#clipOpen').onclick=()=>{
-  const u=$('#clipUrl').value.trim()||'http://192.168.0.3:8790';
-  window.open(u,'_blank');
-};
-
 $$('[data-goto]').forEach(b=>b.onclick=()=>showTab(b.dataset.goto));
 function showTab(name){
   $$('.tab').forEach(t=>t.classList.toggle('on',t.dataset.tab===name));
