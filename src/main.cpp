@@ -14,7 +14,7 @@
 #include "secrets.h"
 #include "web_page.h"
 
-#define FW_VERSION "1.5.3"
+#define FW_VERSION "1.5.4"
 
 TFT_eSPI tft = TFT_eSPI();
 ESP8266WebServer server(80);
@@ -501,13 +501,13 @@ static void drawMagpieAccount(const QuotaAccount& a, int y, uint8_t layout) {
   uint8_t font;
   if (layout == 2) {
     drawMagpieName(a, 14, y + 12, SCREEN_W - 28, 4, y + 44, 16, 110);
-    cx1 = 76; cx2 = 164; cy = y + 113; r = 39; ir = 33; maxW = 86; font = 4;
+    cx1 = 72; cx2 = 168; cy = y + 116; r = 42; ir = 37; maxW = 94; font = 4;
   } else if (layout == 1) {
     drawMagpieName(a, 14, y + 8, 118, 2, y + 26, 12, 108);
-    cx1 = 158; cx2 = 207; cy = y + 29; r = 17; ir = 12; maxW = 44; font = 1;
+    cx1 = 158; cx2 = 207; cy = y + 29; r = 18; ir = 13; maxW = 44; font = 1;
   } else {
     drawMagpieName(a, 14, y + 11, 104, 2, y + 30, 13, 90);
-    cx1 = 151; cx2 = 207; cy = y + 47; r = 26; ir = 20; maxW = 54; font = 2;
+    cx1 = 151; cx2 = 207; cy = y + 47; r = 26; ir = 21; maxW = 54; font = 2;
   }
 
   for (uint8_t i = 0; i < a.windowCount && i < 2; i++) {
