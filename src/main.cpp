@@ -14,7 +14,7 @@
 #include "secrets.h"
 #include "web_page.h"
 
-#define FW_VERSION "1.4.4"
+#define FW_VERSION "1.4.6"
 
 TFT_eSPI tft = TFT_eSPI();
 ESP8266WebServer server(80);
@@ -709,25 +709,60 @@ static bool sameClockMinute(time_t a, time_t b) {
 static void fetchQuota() {
   if (WiFi.status() != WL_CONNECTED) return;
 
-  WiFiClient client;
-  HTTPClient http;
-  http.setTimeout(6000);
-  http.setUserAgent("ZWIOO-Quota/1.2");
+  String url = String(cfg.magpieUrl);
+  WiFiClientSecure* secure = nullptr;
+  WiFiClient* client = nullptr;
+  if (url.startsWith("https://")) {
+    secure = new WiFiClientSecure();
+    if (!secure) {
+      g_lastHttpCode = -100;
+      drawFooter();
+      return;
+    }
+    secure->setInsecure();
+    secure->setBufferSizes(4096, 512);
+    secure->setTimeout(12000);
+    client = secure;
+  } else {
+    client = new WiFiClient();
+    if (!client) {
+      g_lastHttpCode = -100;
+      drawFooter();
+      return;
+    }
+    client->setTimeout(12000);
+  }
 
-  if (!http.begin(client, cfg.magpieUrl)) {
+  HTTPClient* http = new HTTPClient();
+  if (!http) {
+    if (secure) delete secure; else delete client;
+    g_lastHttpCode = -100;
+    drawFooter();
+    return;
+  }
+  http->setTimeout(12000);
+  http->setUserAgent("ZWIOO-Quota/1.3");
+
+  if (!http->begin(*client, url)) {
+    delete http;
+    if (secure) delete secure; else delete client;
     g_lastHttpCode = -100;
     Serial.println("quota: http.begin failed");
     drawFooter();
     return;
   }
-  http.addHeader("Authorization", String("Bearer ") + cfg.magpieKey);
+  http->addHeader("Authorization", String("Bearer ") + cfg.magpieKey);
 
-  int code = http.GET();
+  int code = http->GET();
   g_lastHttpCode = code;
+  String body;
+  if (code == 200) body = http->getString();
+  http->end();
+  delete http;
+  if (secure) delete secure; else delete client;
+
   if (code == 200) {
-    String body = http.getString();
-    http.end();
-    QuotaAccount oldAcc[4];
+    static QuotaAccount oldAcc[4];
     uint8_t oldCount = g_accountCount;
     bool oldValid = g_quotaValid;
     time_t oldEpoch = g_lastFetchEpoch;
@@ -747,7 +782,6 @@ static void fetchQuota() {
       drawFooter();
     }
   } else {
-    http.end();
     Serial.printf("quota: HTTP %d\n", code);
     drawFooter();
   }
@@ -877,8 +911,7 @@ static bool clipHttpRequest(const String& url, bool isPost, const String& body,
 
   HTTPClient* http = new HTTPClient();
   if (!http) {
-    delete secure;
-    delete client;
+    if (secure) delete secure; else delete client;
     return false;
   }
   http->setTimeout(12000);

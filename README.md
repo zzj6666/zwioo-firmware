@@ -5,8 +5,8 @@ ZWIOO 是给 240×240 小电视（ESP8266EX + ST7789）做的自定义固件，�
 ## 功能
 
 - 显示插件：
-  - **时钟 + 额度**：NTP 时钟 + magpie 额度
-  - **CLI Proxy**：CLI Proxy API（Codex / ChatGPT 账号）的 5h / 周额度
+  - **时钟 + 额度**：NTP 时钟 + magpie 额度（支持 HTTP / HTTPS）
+  - **CLI Proxy**：设备直连 CLIProxyAPI（HTTPS），显示 Codex / ChatGPT 账号的 5h / 周额度
 - 网页控制台（`http://<设备IP>/`）：
   - 显示插件切换
   - 亮度拖动预览、夜间模式（起止时间 + 夜间亮度）
