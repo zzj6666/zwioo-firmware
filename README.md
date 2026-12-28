@@ -1,20 +1,40 @@
 # ZWIOO
 
-ZWIOO 是给 240×240 小电视（ESP8266EX + ST7789）做的自定义固件，带网页控制台、OTA 升级和额度显示。
+ZWIOO 是给 240×240 小电视（ESP8266EX + ST7789）做的自定义固件，带 ZWIOO 网页控制台、OTA 升级、Magpie 额度和 CLI Proxy 多服务额度显示。当前固件版本：**v1.5.7**。
 
 ## 功能
 
-- 显示插件：
-  - **Magpie Quota**：magpie 额度（支持 HTTP / HTTPS），与 CLI Proxy 相同的卡片/圆环界面
-  - **CLI Proxy**：设备直连 CLIProxyAPI（HTTPS），支持 Codex、Claude、Gemini CLI、Antigravity、Kimi / Kimi AI、OpenCode Go、Grok / xAI、Copilot 等服务的额度显示；最多 6 个账号，超过 3 个自动分页轮播
-- 网页控制台（`http://<设备IP>/`）：
-  - 显示插件切换
-  - 亮度拖动预览、夜间模式（起止时间 + 夜间亮度）
-  - WiFi、magpie、管理密码、CLIProxyAPI 地址与 Management Key 配置
-  - 固件 OTA 升级、重启、恢复默认
+### 显示插件
+
+设备内置两个显示插件，可在网页控制台的「显示」页面即时切换：
+
+- **Magpie Quota**
+  - 显示 magpie 额度，支持 HTTP / HTTPS
+  - 与 CLI Proxy 一致的卡片 / 圆环界面：顶部状态、更新时间、账号与最低额度摘要，底部 WiFi 信号格和刷新周期
+  - 最多读取 4 个账号，每页显示 3 张卡片；超过 3 个账号时每 8 秒自动轮播
+  - 数据未变化时不会重画屏幕，避免刷新闪烁
+- **CLI Proxy**
+  - 设备直连 CLIProxyAPI 的 v8 management API（HTTPS）
+  - 支持 Codex、Claude、Gemini CLI、Antigravity、Kimi / Kimi AI、OpenCode Go、Grok / xAI、Copilot
+  - 其他带标准 QuotaProvider 插件的服务自动回退到 `/v0/management/quota/fetch`
+  - 最多读取 6 个账号，每页显示 3 张卡片；超过 3 个账号时每 8 秒自动轮播
+  - 每个账号最多显示两个额度窗口
+
+### ZWIOO 控制台
+
+设备联网后访问 `http://<设备IP>/`，包含五个标签页：
+
+- **概览**：设备状态、WiFi、IP、内存、运行时间、当前插件、Magpie / CLI Proxy 额度摘要
+- **显示**：插件切换、屏幕亮度（拖动即时预览）、夜间模式（起止时间 + 夜间亮度）
+- **额度**：Magpie 与 CLI Proxy 额度详情及配置
+- **网络**：WiFi、管理密码（HTTP Basic Auth，用户名 `admin`）
+- **系统**：设备信息、OTA 固件升级、重启、恢复默认设置
+
+其他特性：
+
 - 配置保存在 LittleFS `/config.json`，重启和 OTA 不会丢失
 - WiFi 连接失败 20 秒后自动开启配置热点 `ZWIOO-Setup`（`192.168.4.1`，无密码）
-- 可选 HTTP Basic Auth（用户名 `admin`）
+- 4MB Flash，OTA 升级使用网页上传或 HTTP 接口
 
 ## 硬件
 
@@ -39,6 +59,7 @@ include/web_page.h            ZWIOO 控制台网页（PROGMEM）
 include/fubotv_setup.h        TFT_eSPI / ST7789 引脚配置
 include/secrets.example.h     本地密钥模板
 platformio.ini                PlatformIO 工程配置
+.gitignore                    忽略构建产物、本地密钥和备份
 ```
 
 ## 编译与烧录
@@ -72,21 +93,19 @@ platformio.ini                PlatformIO 工程配置
    curl -F "firmware=@.pio/build/esp12e/firmware.bin" http://<设备IP>/update
    ```
 
-   也可以直接在网页控制台的「系统」页面上传 `firmware.bin`。
+   也可以直接在 ZWIOO 控制台的「系统」页面上传 `firmware.bin`。
 
-## 网页控制台
+## Magpie 额度配置
 
-设备联网后访问 `http://<设备IP>/`，顶部有五个标签页：
+打开 ZWIOO 控制台的「额度」页面，在 **MAGPIE 额度** 卡片中配置：
 
-- **概览**：设备状态、WiFi、IP、内存、运行时间、当前插件、magpie / CLI Proxy 额度摘要
-- **显示**：插件切换、亮度、夜间模式
-- **额度**：magpie 与 CLI Proxy 的额度详情及配置
-- **网络**：WiFi 和管理密码
-- **系统**：设备信息、OTA、重启 / 恢复默认
+- **额度地址**：magpie 额度接口地址，支持 `http://` 和 `https://`
+- **magpie 密钥**：API Key，保存在设备本地配置中
+- **刷新间隔**：默认 60 秒
 
 ## CLI Proxy 额度（设备直连）
 
-固件直接通过 HTTPS 请求 CLIProxyAPI 的 v8 management API，不再需要 NAS 桥接服务：
+固件直接通过 HTTPS 请求 CLIProxyAPI 的 v8 management API，不需要 NAS 桥接服务：
 
 ```
 设备 → https://<CLIProxyAPI 地址>/v8/management/credentials
@@ -105,10 +124,10 @@ platformio.ini                PlatformIO 工程配置
    - **OpenCode Go**：`opencode.ai/zen/go/v1/usage`（Rolling / Weekly / Monthly）
    - **Grok / xAI**：`cli-chat-proxy.grok.com/v1/billing?format=credits`
    - **Copilot**：`api.github.com/copilot_internal/user`
-3. 其他带标准 QuotaProvider 插件的服务，会自动尝试 `POST /v0/management/quota/fetch` 获取统一格式额度
+3. 其他带标准 QuotaProvider 插件的服务，自动尝试 `POST /v0/management/quota/fetch`
 4. 解析剩余额度并显示在设备屏幕上（每个账号最多显示两个窗口）
 
-配置方式：打开 ZWIOO 控制台的「额度」页面，在 **CLI PROXY（CODEX）** 卡片中填写：
+配置方式：打开 ZWIOO 控制台的「额度」页面，在 CLI Proxy 卡片中填写：
 
 - **CLIProxyAPI 地址**：例如 `https://your-cliproxy.example.com`
 - **Management Key**：CLIProxyAPI 的 Management Key
@@ -116,8 +135,10 @@ platformio.ini                PlatformIO 工程配置
 
 Management Key 直接保存在设备 LittleFS 的 `/config.json` 中，只通过 HTTPS 发往配置的 CLIProxyAPI 地址。遇到 401/403 会退避 30 分钟，避免反复触发 IP 封禁。
 
+> 说明：为适配 ESP8266 的内存限制，当前 HTTPS 连接未启用证书链校验。
+
 ## 注意
 
-- 不要提交 `include/secrets.h`、`cliproxy-quota/` 或任何真实密钥。
-- 设备直连 CLIProxyAPI 遇到 401/403 会退避 30 分钟，避免反复触发 IP 封禁。
+- 不要提交 `include/secrets.h`、`cliproxy-quota/`、`fubotv-backup/` 或任何真实密钥与备份。
 - 修改 WiFi 后设备会断开重连；连不上会自动开启 `ZWIOO-Setup` 热点。
+- 旧版 NAS 桥接方案已移除，设备不再依赖外部桥接服务。
