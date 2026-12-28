@@ -1,0 +1,16 @@
+# PlatformIO build output
+.pio/
+
+# Local secrets (WiFi password, magpie key, ...)
+include/secrets.h
+
+# Local debug artifacts
+monitor.log
+monitor.pid
+serial_monitor.py
+
+# Bridge runtime config (contains the CLIProxy management key)
+bridge/config.json
+__pycache__/
+*.pyc
+.DS_Store
