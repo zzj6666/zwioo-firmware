@@ -6,7 +6,7 @@ ZWIOO 是给 240×240 小电视（ESP8266EX + ST7789）做的自定义固件，�
 
 - 显示插件：
   - **时钟 + 额度**：NTP 时钟 + magpie 额度（支持 HTTP / HTTPS）
-  - **CLI Proxy**：设备直连 CLIProxyAPI（HTTPS），显示 Codex / ChatGPT 账号的 5h / 周额度
+  - **CLI Proxy**：设备直连 CLIProxyAPI（HTTPS），支持 Codex、Claude、Gemini CLI、Antigravity、Kimi / Kimi AI、OpenCode Go、Grok / xAI、Copilot 等服务的额度显示；最多 6 个账号，超过 3 个自动分页轮播
 - 网页控制台（`http://<设备IP>/`）：
   - 显示插件切换
   - 亮度拖动预览、夜间模式（起止时间 + 夜间亮度）
@@ -96,9 +96,18 @@ bridge/                       旧版 NAS 桥接方案（当前固件已无需使
 
 读取流程：
 
-1. `GET /v8/management/credentials` 列出 Codex / ChatGPT 账号凭证（最多取 3 个）
-2. 对每个账号 `POST /v8/management/requests/api-call` 请求 `https://chatgpt.com/backend-api/wham/usage`
-3. 解析 `5h` / `7d` 剩余额度并显示在设备屏幕上
+1. `GET /v8/management/credentials` 列出所有凭证（最多取 6 个）
+2. 对每个账号 `POST /v8/management/requests/api-call`，按服务调用各自的额度接口：
+   - **Codex**：`chatgpt.com/backend-api/wham/usage`（5H / 7D）
+   - **Claude**：`api.anthropic.com/api/oauth/usage`（5H / 7D / Opus / Sonnet）
+   - **Gemini CLI**：`cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota`
+   - **Antigravity**：`cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels`
+   - **Kimi / Kimi AI**：`api.kimi.com/coding/v1/usages` / `api.kimi.ai/coding/v1/usages`
+   - **OpenCode Go**：`opencode.ai/zen/go/v1/usage`（Rolling / Weekly / Monthly）
+   - **Grok / xAI**：`cli-chat-proxy.grok.com/v1/billing?format=credits`
+   - **Copilot**：`api.github.com/copilot_internal/user`
+3. 其他带标准 QuotaProvider 插件的服务，会自动尝试 `POST /v0/management/quota/fetch` 获取统一格式额度
+4. 解析剩余额度并显示在设备屏幕上（每个账号最多显示两个窗口）
 
 配置方式：打开 ZWIOO 控制台的「额度」页面，在 **CLI PROXY（CODEX）** 卡片中填写：
 

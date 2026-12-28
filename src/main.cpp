@@ -14,7 +14,7 @@
 #include "secrets.h"
 #include "web_page.h"
 
-#define FW_VERSION "1.4.6"
+#define FW_VERSION "1.5.1"
 
 TFT_eSPI tft = TFT_eSPI();
 ESP8266WebServer server(80);
@@ -790,38 +790,50 @@ static void fetchQuota() {
 // ---------------------------------------------------------------- cli proxy quota (direct HTTPS)
 enum ClipError { CLIP_OK = 0, CLIP_NO_KEY, CLIP_NET, CLIP_AUTH, CLIP_DATA };
 
+static const uint8_t CLIP_MAX_ACCOUNTS = 6;
+
 struct ClipWindow {
-  char label[6];
+  char label[12];
   uint8_t used;
   uint8_t remaining;
 };
 
 struct ClipAccount {
   char name[20];
-  char plan[10];
+  char plan[24];
   uint8_t windowCount;
   ClipWindow windows[2];
   bool failed;
 };
 
 struct ClipCred {
-  char authIndex[96];
-  char accountId[64];
+  char authIndex[48];
+  char accountId[48];
+  char projectId[48];
+  char baseUrl[64];
   char name[20];
-  char plan[12];
+  char channel[12];
+  char plan[16];
 };
 
-static const char* CLIP_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
+struct ClipHeader {
+  const char* name;
+  const char* value;
+};
+
+static const char* CLIP_CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
 static const char* CLIP_CODEX_UA = "codex-tui/0.149.1 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.149.1)";
 
-static ClipAccount g_clipAccounts[3];
-static ClipCred g_clipCredsTmp[3];
-static ClipAccount g_clipAccountsTmp[3];
+static ClipAccount g_clipAccounts[CLIP_MAX_ACCOUNTS];
+static ClipCred g_clipCredsTmp[CLIP_MAX_ACCOUNTS];
+static ClipAccount g_clipAccountsTmp[CLIP_MAX_ACCOUNTS];
 static uint8_t g_clipCount = 0;
 static bool g_clipValid = false;
 static uint8_t g_clipError = CLIP_NO_KEY;
 static char g_clipErrMsg[40] = "";
 static time_t g_clipLastEpoch = 0;
+static uint8_t g_clipPage = 0;
+static uint32_t g_clipPageMs = 0;
 
 static const char* clipErrorText() {
   if (g_clipErrMsg[0]) return g_clipErrMsg;
@@ -830,7 +842,7 @@ static const char* clipErrorText() {
     case CLIP_NO_KEY: return "not configured";
     case CLIP_NET: return "network error";
     case CLIP_AUTH: return "auth failed / IP banned";
-    case CLIP_DATA: return "no codex quota";
+    case CLIP_DATA: return "no quota data";
     default: return "error";
   }
 }
@@ -850,6 +862,7 @@ static void clipSetError(uint8_t err, const char* msg) {
   g_clipValid = false;
   g_clipCount = 0;
   g_clipLastEpoch = 0;
+  g_clipPage = 0;
 }
 
 static bool asciiEqCI(const char* a, const char* b) {
@@ -864,7 +877,19 @@ static bool asciiEqCI(const char* a, const char* b) {
   return *a == 0 && *b == 0;
 }
 
-static void copyClipName(char* dst, size_t cap, const char* email) {
+static void clipLowerCopy(char* dst, size_t cap, const char* src) {
+  if (!src) src = "";
+  size_t n = 0;
+  for (const char* p = src; *p && n + 1 < cap; ++p) {
+    char c = *p;
+    if (c >= 'A' && c <= 'Z') c += 32;
+    if ((unsigned char)c < 32 || (unsigned char)c >= 0x80) c = '_';
+    dst[n++] = c;
+  }
+  dst[n] = 0;
+}
+
+static void copyClipName(char* dst, size_t cap, const char* email, const char* fallback) {
   size_t n = 0;
   if (email) {
     for (const unsigned char* p = (const unsigned char*)email; *p && *p != '@' && n + 1 < cap && n < 18; ++p) {
@@ -873,7 +898,7 @@ static void copyClipName(char* dst, size_t cap, const char* email) {
     }
   }
   dst[n] = 0;
-  if (!n) copyStr(dst, cap, "codex");
+  if (!n) copyStr(dst, cap, fallback ? fallback : "codex");
 }
 
 static void copyVariantText(char* dst, size_t cap, JsonVariant v, const char* fallback) {
@@ -885,6 +910,83 @@ static void copyVariantText(char* dst, size_t cap, JsonVariant v, const char* fa
     }
   } else {
     copyStr(dst, cap, fallback ? fallback : "");
+  }
+}
+
+static void clipNormalizeChannel(const char* raw, char* out, size_t cap) {
+  char low[24];
+  clipLowerCopy(low, sizeof(low), raw ? raw : "");
+  if (!strcmp(low, "gemini") || !strcmp(low, "gemini_cli") || !strcmp(low, "geminicli") || !strcmp(low, "gemini-cli")) {
+    copyStr(out, cap, "gemini-cli");
+  } else if (!strcmp(low, "opencode_go") || !strcmp(low, "opencodego") || !strcmp(low, "opencode-go")) {
+    copyStr(out, cap, "opencode-go");
+  } else if (!strcmp(low, "kimi_ai") || !strcmp(low, "kimiai") || !strcmp(low, "kimi-ai")) {
+    copyStr(out, cap, "kimi-ai");
+  } else if (!strcmp(low, "grok") || !strcmp(low, "xai")) {
+    copyStr(out, cap, "xai");
+  } else if (!strcmp(low, "codex") || !strcmp(low, "claude") || !strcmp(low, "antigravity") || !strcmp(low, "kimi") || !strcmp(low, "copilot")) {
+    copyStr(out, cap, low);
+  } else {
+    copyStr(out, cap, low[0] ? low : "unknown");
+  }
+}
+
+static const char* clipChannelBadge(const char* channel) {
+  if (!strcmp(channel, "codex")) return "CODEX";
+  if (!strcmp(channel, "claude")) return "CLAUDE";
+  if (!strcmp(channel, "gemini-cli")) return "GEMINI";
+  if (!strcmp(channel, "antigravity")) return "ANTIGRAV";
+  if (!strcmp(channel, "kimi")) return "KIMI";
+  if (!strcmp(channel, "kimi-ai")) return "KIMI AI";
+  if (!strcmp(channel, "opencode-go")) return "OPENCODE";
+  if (!strcmp(channel, "xai")) return "GROK";
+  if (!strcmp(channel, "copilot")) return "COPILOT";
+  return "CLI";
+}
+
+static void clipSetPlan(ClipAccount& a, const char* channel, const char* rawPlan) {
+  const char* badge = clipChannelBadge(channel);
+  char unknownBadge[16] = "";
+  if (!strcmp(badge, "CLI")) {
+    copyAscii(unknownBadge, sizeof(unknownBadge), channel, "CLI");
+    for (size_t i = 0; unknownBadge[i]; i++) {
+      if (unknownBadge[i] >= 'a' && unknownBadge[i] <= 'z') unknownBadge[i] -= 32;
+    }
+    badge = unknownBadge;
+  }
+  char p[16];
+  copyAscii(p, sizeof(p), rawPlan ? rawPlan : "", "");
+  for (size_t i = 0; p[i]; i++) {
+    if (p[i] >= 'a' && p[i] <= 'z') p[i] -= 32;
+  }
+  if (p[0] && !asciiEqCI(p, badge) && !asciiEqCI(p, "CODEX") && !asciiEqCI(p, "CLAUDE") &&
+      !asciiEqCI(p, "GEMINI") && !asciiEqCI(p, "GROK") && !asciiEqCI(p, "KIMI")) {
+    snprintf(a.plan, sizeof(a.plan), "%s %s", badge, p);
+  } else {
+    copyStr(a.plan, sizeof(a.plan), badge);
+  }
+}
+
+static void clipAddWindow(ClipAccount& a, const char* label, int remaining) {
+  if (a.windowCount >= 2) return;
+  remaining = constrain(remaining, 0, 100);
+  ClipWindow& w = a.windows[a.windowCount++];
+  copyStr(w.label, sizeof(w.label), label);
+  w.remaining = (uint8_t)remaining;
+  w.used = (uint8_t)(100 - remaining);
+}
+
+static void clipAddWindowWorst2(ClipAccount& a, const char* label, int remaining) {
+  remaining = constrain(remaining, 0, 100);
+  if (a.windowCount < 2) {
+    clipAddWindow(a, label, remaining);
+    return;
+  }
+  uint8_t idx = (a.windows[0].remaining >= a.windows[1].remaining) ? 0 : 1;
+  if (remaining < a.windows[idx].remaining) {
+    copyStr(a.windows[idx].label, sizeof(a.windows[idx].label), label);
+    a.windows[idx].remaining = (uint8_t)remaining;
+    a.windows[idx].used = (uint8_t)(100 - remaining);
   }
 }
 
@@ -923,6 +1025,7 @@ static bool clipHttpRequest(const String& url, bool isPost, const String& body,
     return false;
   }
   http->addHeader("Authorization", String("Bearer ") + cfg.clipKey);
+  http->addHeader("X-Management-Key", cfg.clipKey);
   if (isPost) http->addHeader("Content-Type", "application/json");
   status = isPost ? http->POST(body) : http->GET();
   bool ok = (status == 200);
@@ -934,6 +1037,48 @@ static bool clipHttpRequest(const String& url, bool isPost, const String& body,
   return ok;
 }
 
+static bool clipApiCall(const String& base, const ClipCred& cred, const char* method,
+                        const char* url, const ClipHeader* headers, uint8_t headerCount,
+                        const String& data, String& bodyOut, int& upstreamStatus) {
+  String payload;
+  {
+    JsonDocument req;
+    req["auth_index"] = cred.authIndex;
+    req["method"] = method;
+    req["url"] = url;
+    JsonObject h = req["header"].to<JsonObject>();
+    h["Authorization"] = "Bearer $TOKEN$";
+    for (uint8_t i = 0; i < headerCount; i++) {
+      if (headers[i].name && headers[i].value) h[headers[i].name] = headers[i].value;
+    }
+    if (data.length()) req["data"] = data;
+    serializeJson(req, payload);
+  }
+
+  String resp;
+  int st = 0;
+  if (!clipHttpRequest(base + "/v8/management/requests/api-call", true, payload, resp, st)) {
+    upstreamStatus = st;
+    return false;
+  }
+
+  {
+    JsonDocument filter;
+    filter["status_code"] = true;
+    filter["body"] = true;
+    JsonDocument outer;
+    if (deserializeJson(outer, resp, DeserializationOption::Filter(filter))) {
+      upstreamStatus = -2;
+      return false;
+    }
+    resp = String();
+    upstreamStatus = outer["status_code"] | 0;
+    const char* raw = outer["body"] | "";
+    bodyOut = raw;
+  }
+  return true;
+}
+
 static bool parseClipCredentials(const String& body, ClipCred* out, uint8_t& count) {
   JsonDocument filter;
   filter["files"][0]["provider"] = true;
@@ -942,8 +1087,13 @@ static bool parseClipCredentials(const String& body, ClipCred* out, uint8_t& cou
   filter["files"][0]["auth_index"] = true;
   filter["files"][0]["email"] = true;
   filter["files"][0]["name"] = true;
+  filter["files"][0]["label"] = true;
   filter["files"][0]["plan_type"] = true;
+  filter["files"][0]["plan"] = true;
+  filter["files"][0]["project_id"] = true;
+  filter["files"][0]["account_id"] = true;
   filter["files"][0]["chatgpt_account_id"] = true;
+  filter["files"][0]["base_url"] = true;
   filter["files"][0]["id_token"]["chatgpt_account_id"] = true;
   filter["files"][0]["id_token"]["plan_type"] = true;
 
@@ -952,19 +1102,22 @@ static bool parseClipCredentials(const String& body, ClipCred* out, uint8_t& cou
 
   count = 0;
   for (JsonObject f : doc["files"].as<JsonArray>()) {
-    if (count >= 3) break;
+    if (count >= CLIP_MAX_ACCOUNTS) break;
     const char* provider = f["provider"] | "";
     if (!provider[0]) provider = f["type"] | "";
-    if (!asciiEqCI(provider, "codex")) continue;
+    if (!provider[0]) continue;
     if (f["disabled"] | false) continue;
 
     ClipCred& c = out[count];
     memset(&c, 0, sizeof(c));
+    clipNormalizeChannel(provider, c.channel, sizeof(c.channel));
     copyVariantText(c.authIndex, sizeof(c.authIndex), f["auth_index"], "");
     if (!c.authIndex[0]) continue;
 
-    const char* accountId = f["chatgpt_account_id"] | "";
+    const char* accountId = f["account_id"] | "";
+    if (!accountId[0]) accountId = f["chatgpt_account_id"] | "";
     const char* plan = f["plan_type"] | "";
+    if (!plan[0]) plan = f["plan"] | "";
     if (f["id_token"].is<JsonObject>()) {
       JsonObject idt = f["id_token"].as<JsonObject>();
       const char* v = idt["chatgpt_account_id"] | "";
@@ -972,41 +1125,21 @@ static bool parseClipCredentials(const String& body, ClipCred* out, uint8_t& cou
       v = idt["plan_type"] | "";
       if (v[0]) plan = v;
     }
+    copyVariantText(c.projectId, sizeof(c.projectId), f["project_id"], "");
+    copyVariantText(c.baseUrl, sizeof(c.baseUrl), f["base_url"], "");
     copyStr(c.accountId, sizeof(c.accountId), accountId);
     copyStr(c.plan, sizeof(c.plan), plan);
 
     const char* email = f["email"] | "";
     if (!email[0]) email = f["name"] | "";
-    copyClipName(c.name, sizeof(c.name), email);
+    if (!email[0]) email = f["label"] | "";
+    copyClipName(c.name, sizeof(c.name), email, c.channel);
     count++;
   }
   return true;
 }
 
-static void clipAddWindow(JsonVariant w, const char* defaultLabel, ClipAccount& a) {
-  if (a.windowCount >= 2 || !w.is<JsonObject>()) return;
-  JsonVariant usedRaw = w["used_percent"];
-  if (usedRaw.isNull()) usedRaw = w["usedPercent"];
-  if (usedRaw.isNull()) return;
-
-  int used = (int)lroundf(usedRaw.as<float>());
-  used = constrain(used, 0, 100);
-  long secs = w["limit_window_seconds"] | 0;
-  if (!secs) secs = w["limitWindowSeconds"] | 0;
-
-  const char* label = defaultLabel;
-  if (secs >= 15000 && secs <= 20000) label = "5h";
-  else if (secs >= 500000 && secs < 2500000) label = "7d";
-  else if (secs >= 2500000) label = "30d";
-
-  ClipWindow& cw = a.windows[a.windowCount];
-  copyStr(cw.label, sizeof(cw.label), label);
-  cw.used = (uint8_t)used;
-  cw.remaining = (uint8_t)(100 - used);
-  a.windowCount++;
-}
-
-static bool parseClipUsage(const String& body, const char* fallbackPlan, ClipAccount& a) {
+static bool parseCodexUsage(const String& body, char* planOut, size_t planCap, ClipAccount& a) {
   JsonDocument filter;
   filter["rate_limit"]["primary_window"]["used_percent"] = true;
   filter["rate_limit"]["primary_window"]["usedPercent"] = true;
@@ -1029,19 +1162,348 @@ static bool parseClipUsage(const String& body, const char* fallbackPlan, ClipAcc
   JsonVariant rate = doc["rate_limit"];
   if (!rate.is<JsonObject>()) rate = doc["rateLimit"];
   if (rate.is<JsonObject>()) {
-    JsonVariant w = rate["primary_window"];
-    if (!w.is<JsonObject>()) w = rate["primaryWindow"];
-    clipAddWindow(w, "5h", a);
-    w = rate["secondary_window"];
-    if (!w.is<JsonObject>()) w = rate["secondaryWindow"];
-    clipAddWindow(w, "7d", a);
+    const char* snake[2] = {"primary_window", "secondary_window"};
+    const char* camel[2] = {"primaryWindow", "secondaryWindow"};
+    const char* defLabel[2] = {"5H", "7D"};
+    for (uint8_t i = 0; i < 2; i++) {
+      JsonVariant w = rate[snake[i]];
+      if (!w.is<JsonObject>()) w = rate[camel[i]];
+      if (!w.is<JsonObject>()) continue;
+      JsonVariant usedV = w["used_percent"];
+      if (usedV.isNull()) usedV = w["usedPercent"];
+      if (usedV.isNull()) continue;
+      int used = constrain((int)lroundf(usedV.as<float>()), 0, 100);
+      long secs = w["limit_window_seconds"] | 0;
+      if (!secs) secs = w["limitWindowSeconds"] | 0;
+      const char* label = defLabel[i];
+      if (secs >= 15000 && secs <= 20000) label = "5H";
+      else if (secs >= 500000 && secs < 2500000) label = "7D";
+      else if (secs >= 2500000) label = "30D";
+      clipAddWindow(a, label, 100 - used);
+    }
   }
-
   const char* plan = doc["plan_type"] | "";
   if (!plan[0]) plan = doc["planType"] | "";
-  if (!plan[0]) plan = fallbackPlan ? fallbackPlan : "";
-  copyAscii(a.plan, sizeof(a.plan), plan, "");
+  copyAscii(planOut, planCap, plan, "");
   return a.windowCount > 0;
+}
+
+static bool parseClaudeUsage(const String& body, char* planOut, size_t planCap, ClipAccount& a) {
+  JsonDocument filter;
+  const char* keys[4] = {"five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"};
+  for (uint8_t i = 0; i < 4; i++) filter[keys[i]]["utilization"] = true;
+  JsonDocument doc;
+  if (deserializeJson(doc, body, DeserializationOption::Filter(filter))) return false;
+  const char* labels[4] = {"5H", "7D", "OPUS", "SONNET"};
+  for (uint8_t i = 0; i < 4 && a.windowCount < 2; i++) {
+    JsonVariant w = doc[keys[i]];
+    if (!w.is<JsonObject>()) continue;
+    JsonVariant u = w["utilization"];
+    if (u.isNull()) continue;
+    int used = constrain((int)lroundf(u.as<float>()), 0, 100);
+    clipAddWindow(a, labels[i], 100 - used);
+  }
+  (void)planOut;
+  (void)planCap;
+  return a.windowCount > 0;
+}
+
+static bool parseGrokUsage(const String& body, char* planOut, size_t planCap, ClipAccount& a) {
+  JsonDocument filter;
+  filter["config"]["creditUsagePercent"] = true;
+  filter["config"]["onDemandCap"]["val"] = true;
+  filter["config"]["onDemandUsed"]["val"] = true;
+  filter["creditUsagePercent"] = true;
+  JsonDocument doc;
+  if (deserializeJson(doc, body, DeserializationOption::Filter(filter))) return false;
+  float used = -1.0f;
+  JsonVariant cfg = doc["config"];
+  if (cfg.is<JsonObject>()) {
+    JsonVariant v = cfg["creditUsagePercent"];
+    if (!v.isNull()) used = v.as<float>();
+    if (used < 0) {
+      JsonVariant cap = cfg["onDemandCap"]["val"];
+      JsonVariant od = cfg["onDemandUsed"]["val"];
+      if (!cap.isNull() && !od.isNull() && cap.as<float>() > 0) {
+        used = od.as<float>() / cap.as<float>() * 100.0f;
+      }
+    }
+  }
+  if (used < 0) {
+    JsonVariant v = doc["creditUsagePercent"];
+    if (!v.isNull()) used = v.as<float>();
+  }
+  if (used < 0) return false;
+  int remain = 100 - constrain((int)lroundf(used), 0, 100);
+  clipAddWindow(a, "CREDITS", remain);
+  (void)planOut;
+  (void)planCap;
+  return true;
+}
+
+static bool clipKimiRemaining(JsonVariant m, int& outRem) {
+  if (!m.is<JsonObject>()) return false;
+  JsonVariant limV = m["limit"];
+  if (limV.isNull()) limV = m["total"];
+  if (limV.isNull()) return false;
+  float limit = limV.as<float>();
+  if (limit <= 0) return false;
+  JsonVariant remV = m["remaining"];
+  if (!remV.isNull()) {
+    outRem = constrain((int)lroundf(remV.as<float>() / limit * 100.0f), 0, 100);
+    return true;
+  }
+  JsonVariant usedV = m["used"];
+  if (!usedV.isNull()) {
+    outRem = 100 - constrain((int)lroundf(usedV.as<float>() / limit * 100.0f), 0, 100);
+    return true;
+  }
+  return false;
+}
+
+static bool parseKimiUsage(const String& body, char* planOut, size_t planCap, ClipAccount& a) {
+  JsonDocument filter;
+  filter["usage"]["limit"] = true;
+  filter["usage"]["total"] = true;
+  filter["usage"]["remaining"] = true;
+  filter["usage"]["used"] = true;
+  filter["limits"][0]["limit"] = true;
+  filter["limits"][0]["total"] = true;
+  filter["limits"][0]["remaining"] = true;
+  filter["limits"][0]["used"] = true;
+  filter["limits"][0]["detail"]["limit"] = true;
+  filter["limits"][0]["detail"]["total"] = true;
+  filter["limits"][0]["detail"]["remaining"] = true;
+  filter["limits"][0]["detail"]["used"] = true;
+  JsonDocument doc;
+  if (deserializeJson(doc, body, DeserializationOption::Filter(filter))) return false;
+
+  int rem = 0;
+  if (clipKimiRemaining(doc["usage"], rem)) clipAddWindow(a, "USAGE", rem);
+  uint8_t idx = 0;
+  for (JsonVariant item : doc["limits"].as<JsonArray>()) {
+    if (a.windowCount >= 2) break;
+    JsonVariant detail = item["detail"];
+    if (!detail.is<JsonObject>()) detail = item;
+    if (clipKimiRemaining(detail, rem)) {
+      char label[12];
+      snprintf(label, sizeof(label), "LIMIT %u", (unsigned)(idx + 1));
+      clipAddWindow(a, label, rem);
+    }
+    idx++;
+  }
+  (void)planOut;
+  (void)planCap;
+  return a.windowCount > 0;
+}
+
+static bool parseGeminiUsage(const String& body, char* planOut, size_t planCap, ClipAccount& a) {
+  JsonDocument filter;
+  filter["buckets"][0]["modelId"] = true;
+  filter["buckets"][0]["model_id"] = true;
+  filter["buckets"][0]["remainingFraction"] = true;
+  filter["buckets"][0]["remaining_fraction"] = true;
+  JsonDocument doc;
+  if (deserializeJson(doc, body, DeserializationOption::Filter(filter))) return false;
+
+  int rem[4] = {101, 101, 101, 101};
+  for (JsonVariant raw : doc["buckets"].as<JsonArray>()) {
+    if (!raw.is<JsonObject>()) continue;
+    const char* id = raw["modelId"] | "";
+    if (!id[0]) id = raw["model_id"] | "";
+    if (!id[0]) continue;
+    char low[48];
+    clipLowerCopy(low, sizeof(low), id);
+    uint8_t gi = 3;
+    if (strstr(low, "flash-lite")) gi = 0;
+    else if (strstr(low, "flash")) gi = 1;
+    else if (strstr(low, "pro")) gi = 2;
+    JsonVariant rf = raw["remainingFraction"];
+    if (rf.isNull()) rf = raw["remaining_fraction"];
+    if (rf.isNull()) continue;
+    int r = constrain((int)lroundf(rf.as<float>() * 100.0f), 0, 100);
+    if (r < rem[gi]) rem[gi] = r;
+  }
+  const char* labels[4] = {"FLASH LITE", "FLASH", "PRO", "OTHER"};
+  for (uint8_t i = 0; i < 4; i++) {
+    if (rem[i] <= 100) clipAddWindowWorst2(a, labels[i], rem[i]);
+  }
+  (void)planOut;
+  (void)planCap;
+  return a.windowCount > 0;
+}
+
+static bool parseAntigravityUsage(const String& body, char* planOut, size_t planCap, ClipAccount& a) {
+  JsonDocument filter;
+  filter["models"]["*"]["quotaInfo"]["remainingFraction"] = true;
+  filter["models"]["*"]["quotaInfo"]["remaining_fraction"] = true;
+  filter["models"]["*"]["quota_info"]["remainingFraction"] = true;
+  filter["models"]["*"]["quota_info"]["remaining_fraction"] = true;
+  filter["paid_tier"] = true;
+  filter["current_tier"] = true;
+  JsonDocument doc;
+  if (deserializeJson(doc, body, DeserializationOption::Filter(filter))) return false;
+
+  int rem[6] = {101, 101, 101, 101, 101, 101};
+  for (JsonPair kv : doc["models"].as<JsonObject>()) {
+    const char* id = kv.key().c_str();
+    if (!id) continue;
+    JsonObject entry = kv.value().as<JsonObject>();
+    if (!entry) continue;
+    JsonVariant q = entry["quotaInfo"];
+    if (!q.is<JsonObject>()) q = entry["quota_info"];
+    if (!q.is<JsonObject>()) continue;
+    JsonVariant rf = q["remainingFraction"];
+    if (rf.isNull()) rf = q["remaining_fraction"];
+    if (rf.isNull()) continue;
+    char low[48];
+    clipLowerCopy(low, sizeof(low), id);
+    uint8_t gi = 5;
+    if (strstr(low, "claude")) gi = 0;
+    else if (strstr(low, "flash")) gi = 1;
+    else if (strstr(low, "gemini") && (strstr(low, "pro") || strstr(low, "ultra") || strstr(low, "high"))) gi = 2;
+    else if (strstr(low, "gemini")) gi = 3;
+    else if (strstr(low, "gpt")) gi = 4;
+    int r = constrain((int)lroundf(rf.as<float>() * 100.0f), 0, 100);
+    if (r < rem[gi]) rem[gi] = r;
+  }
+  const char* labels[6] = {"CLAUDE", "GEMFLASH", "GEMPRO", "GEMINI", "GPT", "OTHER"};
+  for (uint8_t i = 0; i < 6; i++) {
+    if (rem[i] <= 100) clipAddWindowWorst2(a, labels[i], rem[i]);
+  }
+  const char* plan = doc["paid_tier"] | "";
+  if (!plan[0]) plan = doc["current_tier"] | "";
+  copyAscii(planOut, planCap, plan, "");
+  return a.windowCount > 0;
+}
+
+static bool parseOpenCodeUsage(const String& body, char* planOut, size_t planCap, ClipAccount& a) {
+  JsonDocument filter;
+  filter["plan"] = true;
+  filter["usage"]["rolling"]["percent"] = true;
+  filter["usage"]["weekly"]["percent"] = true;
+  filter["usage"]["monthly"]["percent"] = true;
+  JsonDocument doc;
+  if (deserializeJson(doc, body, DeserializationOption::Filter(filter))) return false;
+  const char* keys[3] = {"rolling", "weekly", "monthly"};
+  const char* labels[3] = {"ROLL", "WEEK", "MONTH"};
+  for (uint8_t i = 0; i < 3; i++) {
+    JsonVariant w = doc["usage"][keys[i]];
+    if (!w.is<JsonObject>()) continue;
+    JsonVariant p = w["percent"];
+    if (p.isNull()) continue;
+    int used = constrain((int)lroundf(p.as<float>()), 0, 100);
+    clipAddWindowWorst2(a, labels[i], 100 - used);
+  }
+  const char* plan = doc["plan"] | "";
+  copyAscii(planOut, planCap, plan, "");
+  return a.windowCount > 0;
+}
+
+static bool parseCopilotUsage(const String& body, char* planOut, size_t planCap, ClipAccount& a) {
+  JsonDocument filter;
+  filter["copilot_plan"] = true;
+  const char* snapKeys[3] = {"premium_interactions", "chat", "completions"};
+  for (uint8_t i = 0; i < 3; i++) {
+    filter["quota_snapshots"][snapKeys[i]]["percent_remaining"] = true;
+    filter["quota_snapshots"][snapKeys[i]]["remaining"] = true;
+    filter["quota_snapshots"][snapKeys[i]]["entitlement"] = true;
+  }
+  JsonDocument doc;
+  if (deserializeJson(doc, body, DeserializationOption::Filter(filter))) return false;
+  const char* labels[3] = {"PREMIUM", "CHAT", "CODE"};
+  for (uint8_t i = 0; i < 3 && a.windowCount < 2; i++) {
+    JsonVariant snap = doc["quota_snapshots"][snapKeys[i]];
+    if (!snap.is<JsonObject>()) continue;
+    int rem = -1;
+    JsonVariant pct = snap["percent_remaining"];
+    if (!pct.isNull()) {
+      rem = constrain((int)lroundf(pct.as<float>()), 0, 100);
+    } else {
+      JsonVariant remV = snap["remaining"];
+      JsonVariant entV = snap["entitlement"];
+      if (!remV.isNull() && !entV.isNull() && entV.as<float>() > 0) {
+        rem = constrain((int)lroundf(remV.as<float>() / entV.as<float>() * 100.0f), 0, 100);
+      }
+    }
+    if (rem >= 0) clipAddWindow(a, labels[i], rem);
+  }
+  const char* plan = doc["copilot_plan"] | "";
+  copyAscii(planOut, planCap, plan, "");
+  return a.windowCount > 0;
+}
+
+static void clipUpperLabel(char* dst, size_t cap, const char* src) {
+  copyAscii(dst, cap, src ? src : "", "");
+  for (size_t i = 0; dst[i]; i++) {
+    if (dst[i] >= 'a' && dst[i] <= 'z') dst[i] -= 32;
+  }
+  if (!dst[0]) copyStr(dst, cap, "QUOTA");
+}
+
+static bool fetchClipGeneric(const String& base, const ClipCred& cred, ClipAccount& a,
+                             char* planOut, size_t planCap) {
+  String body;
+  {
+    JsonDocument req;
+    req["auth_index"] = cred.authIndex;
+    serializeJson(req, body);
+  }
+  String resp;
+  int st = 0;
+  if (!clipHttpRequest(base + "/v0/management/quota/fetch", true, body, resp, st)) return false;
+  if (st != 200) return false;
+  JsonDocument filter;
+  filter["subscription"]["plan"] = true;
+  filter["subscription"]["tierName"] = true;
+  filter["subscription"]["tierId"] = true;
+  filter["groups"][0]["displayName"] = true;
+  filter["groups"][0]["display_name"] = true;
+  filter["groups"][0]["buckets"][0]["window"] = true;
+  filter["groups"][0]["buckets"][0]["displayName"] = true;
+  filter["groups"][0]["buckets"][0]["display_name"] = true;
+  filter["groups"][0]["buckets"][0]["remainingFraction"] = true;
+  filter["groups"][0]["buckets"][0]["remaining_fraction"] = true;
+  JsonDocument doc;
+  if (deserializeJson(doc, resp, DeserializationOption::Filter(filter))) return false;
+  const char* plan = doc["subscription"]["plan"] | "";
+  if (!plan[0]) plan = doc["subscription"]["tierName"] | "";
+  if (!plan[0]) plan = doc["subscription"]["tierId"] | "";
+  copyAscii(planOut, planCap, plan, "");
+  for (JsonVariant g : doc["groups"].as<JsonArray>()) {
+    if (!g.is<JsonObject>()) continue;
+    const char* gl = g["displayName"] | "";
+    if (!gl[0]) gl = g["display_name"] | "";
+    for (JsonVariant b : g["buckets"].as<JsonArray>()) {
+      if (!b.is<JsonObject>()) continue;
+      const char* wl = b["window"] | "";
+      if (!wl[0]) wl = b["displayName"] | "";
+      if (!wl[0]) wl = b["display_name"] | "";
+      if (!wl[0]) wl = gl;
+      JsonVariant rf = b["remainingFraction"];
+      if (rf.isNull()) rf = b["remaining_fraction"];
+      int r = rf.isNull() ? 100 : constrain((int)lroundf(rf.as<float>() * 100.0f), 0, 100);
+      char label[12];
+      clipUpperLabel(label, sizeof(label), wl);
+      clipAddWindowWorst2(a, label, r);
+    }
+  }
+  return a.windowCount > 0;
+}
+
+static void clipSortAccounts(ClipAccount* accounts, uint8_t count) {
+  for (int i = 1; i < count; i++) {
+    ClipAccount key = accounts[i];
+    int j = i - 1;
+    while (j >= 0) {
+      int a1 = accounts[j].failed ? 1000 : clipLowest(accounts[j]);
+      int a2 = key.failed ? 1000 : clipLowest(key);
+      if (a1 <= a2) break;
+      accounts[j + 1] = accounts[j];
+      j--;
+    }
+    accounts[j + 1] = key;
+  }
 }
 
 static void fetchClip() {
@@ -1079,86 +1541,141 @@ static void fetchClip() {
   }
   response = String();
   if (ccount == 0) {
-    clipSetError(CLIP_DATA, "no codex quota");
+    clipSetError(CLIP_DATA, "no credentials");
     return;
   }
 
   ClipAccount* accounts = g_clipAccountsTmp;
-  memset(accounts, 0, sizeof(ClipAccount) * 3);
+  memset(accounts, 0, sizeof(ClipAccount) * CLIP_MAX_ACCOUNTS);
   uint8_t acount = 0;
   bool authFailed = false;
 
   for (uint8_t i = 0; i < ccount; i++) {
-    String payload;
-    {
-      JsonDocument req;
-      req["auth_index"] = creds[i].authIndex;
-      req["method"] = "GET";
-      req["url"] = CLIP_USAGE_URL;
-      JsonObject h = req["header"].to<JsonObject>();
-      h["Authorization"] = "Bearer $TOKEN$";
-      h["Content-Type"] = "application/json";
-      h["User-Agent"] = CLIP_CODEX_UA;
-      if (creds[i].accountId[0]) h["Chatgpt-Account-Id"] = creds[i].accountId;
-      serializeJson(req, payload);
-    }
-
-    String resp2;
-    int st2 = 0;
-    bool ok2 = clipHttpRequest(base + "/v8/management/requests/api-call", true, payload, resp2, st2);
-    payload = String();
-
+    yield();
+    ESP.wdtFeed();
     ClipAccount& a = accounts[acount++];
     memset(&a, 0, sizeof(a));
     copyStr(a.name, sizeof(a.name), creds[i].name);
-    copyStr(a.plan, sizeof(a.plan), creds[i].plan);
-    a.failed = true;
-    if (st2 == 401 || st2 == 403) {
-      authFailed = true;
-      continue;
-    }
-    if (!ok2 || st2 != 200) continue;
+    clipSetPlan(a, creds[i].channel, creds[i].plan);
+    bool ok = false;
+    bool apiOk = false;
+    int upstreamStatus = 0;
+    String bodyOut;
+    char respPlan[16] = "";
 
-    {
-      JsonDocument filter;
-      filter["status_code"] = true;
-      filter["body"] = true;
-      JsonDocument outer;
-      if (deserializeJson(outer, resp2, DeserializationOption::Filter(filter))) continue;
-      resp2 = String();
-      int upstream = outer["status_code"] | 0;
-      if (upstream != 200) continue;
-      const char* raw = outer["body"] | "";
-      String inner(raw);
-      outer.clear();
-      if (!parseClipUsage(inner, creds[i].plan, a)) {
-        a.windowCount = 0;
-        continue;
+    if (!strcmp(creds[i].channel, "codex")) {
+      ClipHeader hdrs[4];
+      uint8_t hn = 0;
+      hdrs[hn++] = {"Accept", "application/json"};
+      hdrs[hn++] = {"User-Agent", CLIP_CODEX_UA};
+      if (creds[i].accountId[0]) hdrs[hn++] = {"Chatgpt-Account-Id", creds[i].accountId};
+      apiOk = clipApiCall(base, creds[i], "GET", CLIP_CODEX_USAGE_URL, hdrs, hn, "", bodyOut, upstreamStatus);
+      if (apiOk && upstreamStatus == 200) ok = parseCodexUsage(bodyOut, respPlan, sizeof(respPlan), a);
+    } else if (!strcmp(creds[i].channel, "claude")) {
+      ClipHeader hdrs[3] = {
+        {"anthropic-beta", "oauth-2025-04-20"},
+        {"User-Agent", "claude-code/2.1.0"},
+        {"Accept", "application/json"}
+      };
+      apiOk = clipApiCall(base, creds[i], "GET", "https://api.anthropic.com/api/oauth/usage", hdrs, 3, "", bodyOut, upstreamStatus);
+      if (apiOk && upstreamStatus == 200) ok = parseClaudeUsage(bodyOut, respPlan, sizeof(respPlan), a);
+    } else if (!strcmp(creds[i].channel, "gemini-cli")) {
+      if (creds[i].projectId[0]) {
+        String data;
+        {
+          JsonDocument b;
+          b["project"] = creds[i].projectId;
+          serializeJson(b, data);
+        }
+        ClipHeader hdrs[4] = {
+          {"Content-Type", "application/json"},
+          {"User-Agent", "google-api-nodejs-client/9.15.1"},
+          {"X-Goog-Api-Client", "google-cloud-sdk vscode_cloudshelleditor/0.1"},
+          {"Client-Metadata", "{\"ideType\":\"IDE_UNSPECIFIED\",\"platform\":\"PLATFORM_UNSPECIFIED\",\"pluginType\":\"GEMINI\"}"}
+        };
+        apiOk = clipApiCall(base, creds[i], "POST", "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota", hdrs, 4, data, bodyOut, upstreamStatus);
+        if (apiOk && upstreamStatus == 200) ok = parseGeminiUsage(bodyOut, respPlan, sizeof(respPlan), a);
       }
+    } else if (!strcmp(creds[i].channel, "antigravity")) {
+      String data;
+      if (creds[i].projectId[0]) {
+        JsonDocument b;
+        b["project"] = creds[i].projectId;
+        serializeJson(b, data);
+      } else {
+        data = "{}";
+      }
+      ClipHeader hdrs[3] = {
+        {"Content-Type", "application/json"},
+        {"User-Agent", "antigravity/1.21.9 linux/arm64"},
+        {"Accept", "application/json"}
+      };
+      const char* urls[2] = {
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
+        "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels"
+      };
+      for (uint8_t u = 0; u < 2 && !ok; u++) {
+        apiOk = clipApiCall(base, creds[i], "POST", urls[u], hdrs, 3, data, bodyOut, upstreamStatus);
+        if (!apiOk || upstreamStatus != 200) break;
+        ok = parseAntigravityUsage(bodyOut, respPlan, sizeof(respPlan), a);
+      }
+    } else if (!strcmp(creds[i].channel, "kimi") || !strcmp(creds[i].channel, "kimi-ai")) {
+      const char* url = "https://api.kimi.com/coding/v1/usages";
+      if (!strcmp(creds[i].channel, "kimi-ai") || strstr(creds[i].baseUrl, "kimi.ai")) {
+        url = "https://api.kimi.ai/coding/v1/usages";
+      }
+      ClipHeader hdrs[1] = {{"Accept", "application/json"}};
+      apiOk = clipApiCall(base, creds[i], "GET", url, hdrs, 1, "", bodyOut, upstreamStatus);
+      if (apiOk && upstreamStatus == 200) ok = parseKimiUsage(bodyOut, respPlan, sizeof(respPlan), a);
+    } else if (!strcmp(creds[i].channel, "opencode-go")) {
+      String url = "https://opencode.ai/zen/go/v1/usage";
+      if (creds[i].baseUrl[0]) {
+        url = creds[i].baseUrl;
+        while (url.endsWith("/")) url.remove(url.length() - 1);
+        if (!url.endsWith("/usage")) url += "/usage";
+      }
+      ClipHeader hdrs[1] = {{"Accept", "application/json"}};
+      apiOk = clipApiCall(base, creds[i], "GET", url.c_str(), hdrs, 1, "", bodyOut, upstreamStatus);
+      if (apiOk && upstreamStatus == 200) ok = parseOpenCodeUsage(bodyOut, respPlan, sizeof(respPlan), a);
+    } else if (!strcmp(creds[i].channel, "copilot")) {
+      ClipHeader hdrs[3] = {
+        {"Accept", "application/vnd.github+json"},
+        {"User-Agent", "GitHubCopilotChat/0.26.7"},
+        {"X-GitHub-Api-Version", "2022-11-28"}
+      };
+      apiOk = clipApiCall(base, creds[i], "GET", "https://api.github.com/copilot_internal/user", hdrs, 3, "", bodyOut, upstreamStatus);
+      if (apiOk && upstreamStatus == 200) ok = parseCopilotUsage(bodyOut, respPlan, sizeof(respPlan), a);
+    } else if (!strcmp(creds[i].channel, "xai")) {
+      ClipHeader hdrs[3] = {
+        {"Accept", "application/json"},
+        {"X-XAI-Token-Auth", "xai-grok-cli"},
+        {"User-Agent", "CodexBar"}
+      };
+      apiOk = clipApiCall(base, creds[i], "GET", "https://cli-chat-proxy.grok.com/v1/billing?format=credits", hdrs, 3, "", bodyOut, upstreamStatus);
+      if (apiOk && upstreamStatus == 200) ok = parseGrokUsage(bodyOut, respPlan, sizeof(respPlan), a);
+    } else {
+      ok = fetchClipGeneric(base, creds[i], a, respPlan, sizeof(respPlan));
+    }
+
+    if (apiOk && (upstreamStatus == 401 || upstreamStatus == 403)) authFailed = true;
+    if (ok) {
       a.failed = false;
+      clipSetPlan(a, creds[i].channel, respPlan[0] ? respPlan : creds[i].plan);
+    } else {
+      a.failed = true;
+      a.windowCount = 0;
     }
   }
 
-  for (int i = 1; i < acount; i++) {
-    ClipAccount key = accounts[i];
-    int j = i - 1;
-    while (j >= 0) {
-      int a1 = accounts[j].failed ? 1000 : clipLowest(accounts[j]);
-      int a2 = key.failed ? 1000 : clipLowest(key);
-      if (a1 <= a2) break;
-      accounts[j + 1] = accounts[j];
-      j--;
-    }
-    accounts[j + 1] = key;
-  }
+  clipSortAccounts(accounts, acount);
 
-  bool ok = false;
+  bool anyOk = false;
   for (uint8_t i = 0; i < acount; i++) {
-    if (!accounts[i].failed && accounts[i].windowCount > 0) { ok = true; break; }
+    if (!accounts[i].failed && accounts[i].windowCount > 0) { anyOk = true; break; }
   }
-  if (!ok) {
+  if (!anyOk) {
     if (authFailed) clipSetError(CLIP_AUTH, "auth failed / IP banned");
-    else clipSetError(CLIP_DATA, "no codex quota");
+    else clipSetError(CLIP_DATA, "no quota data");
     return;
   }
 
@@ -1167,6 +1684,7 @@ static void fetchClip() {
   g_clipValid = true;
   g_clipError = CLIP_OK;
   g_clipErrMsg[0] = 0;
+  g_clipPage = 0;
   time_t now = time(nullptr);
   g_clipLastEpoch = now > 1600000000 ? now : 0;
   Serial.printf("clip: %u accounts, ok=1\n", (unsigned)acount);
@@ -1271,8 +1789,14 @@ static void drawClipFooter() {
   tft.setTextColor(C_MUTED, C_BG);
   tft.drawString(left, 32, 226, 1);
 
-  char right[20];
-  snprintf(right, sizeof(right), "EVERY %uM", (unsigned)((cfg.clipRefreshSec + 30) / 60));
+  char right[24];
+  uint8_t pages = (g_clipCount + 2) / 3;
+  if (pages > 1) {
+    snprintf(right, sizeof(right), "P%u/%u %uM", (unsigned)(g_clipPage + 1), (unsigned)pages,
+             (unsigned)((cfg.clipRefreshSec + 30) / 60));
+  } else {
+    snprintf(right, sizeof(right), "EVERY %uM", (unsigned)((cfg.clipRefreshSec + 30) / 60));
+  }
   tft.setTextDatum(TR_DATUM);
   tft.drawString(right, SCREEN_W - 8, 226, 1);
   tft.setTextDatum(TL_DATUM);
@@ -1406,25 +1930,49 @@ static void drawClipEmpty() {
 
 static void renderClipScreen() {
   tft.fillScreen(C_BG);
+  g_clipPageMs = millis();
   drawClipHeader();
 
   if (!g_clipValid || g_clipCount == 0) {
     drawClipEmpty();
-  } else if (g_clipCount == 1) {
-    drawClipAccount(g_clipAccounts[0], 46, 2);
-  } else if (g_clipCount == 2) {
-    drawClipAccount(g_clipAccounts[0], 42, 0);
-    drawClipAccount(g_clipAccounts[1], 132, 0);
   } else {
-    drawClipAccount(g_clipAccounts[0], 42, 1);
-    drawClipAccount(g_clipAccounts[1], 102, 1);
-    drawClipAccount(g_clipAccounts[2], 162, 1);
+    uint8_t pages = (g_clipCount + 2) / 3;
+    if (g_clipPage >= pages) g_clipPage = 0;
+    uint8_t start = g_clipPage * 3;
+    uint8_t n = g_clipCount - start;
+    if (n > 3) n = 3;
+    if (n == 1) {
+      drawClipAccount(g_clipAccounts[start], 46, 2);
+    } else if (n == 2) {
+      drawClipAccount(g_clipAccounts[start], 42, 0);
+      drawClipAccount(g_clipAccounts[start + 1], 132, 0);
+    } else {
+      drawClipAccount(g_clipAccounts[start], 42, 1);
+      drawClipAccount(g_clipAccounts[start + 1], 102, 1);
+      drawClipAccount(g_clipAccounts[start + 2], 162, 1);
+    }
   }
   drawClipFooter();
 }
 
-static void pluginClipEnter() { renderClipScreen(); }
-static void pluginClipTick(uint32_t) {}
+static void pluginClipEnter() {
+  g_clipPage = 0;
+  renderClipScreen();
+}
+
+static void pluginClipTick(uint32_t ms) {
+  if (g_clipValid && g_clipCount > 3) {
+    if (ms - g_clipPageMs >= 8000) {
+      g_clipPageMs = ms;
+      uint8_t pages = (g_clipCount + 2) / 3;
+      g_clipPage++;
+      if (g_clipPage >= pages) g_clipPage = 0;
+      renderClipScreen();
+    }
+  } else {
+    g_clipPage = 0;
+  }
+}
 static void pluginClipQuota() {}
 
 // ---------------------------------------------------------------- web
@@ -1509,7 +2057,7 @@ static void handleStatus() {
   }
   c["last"] = clast;
   JsonArray carr = c["accounts"].to<JsonArray>();
-  for (uint8_t i = 0; i < g_clipCount && i < 3; i++) {
+  for (uint8_t i = 0; i < g_clipCount && i < CLIP_MAX_ACCOUNTS; i++) {
     const ClipAccount& a = g_clipAccounts[i];
     JsonObject o = carr.add<JsonObject>();
     o["n"] = a.name;
@@ -1772,7 +2320,7 @@ static void servicesTick() {
 
   if (WiFi.status() == WL_CONNECTED && (int32_t)(ms - g_clipNextMs) >= 0) {
     bool onClip = (g_screen == SCREEN_PLUGIN && g_active && strcmp(g_active->id, "clip") == 0);
-    static ClipAccount oldAcc[3];
+    static ClipAccount oldAcc[CLIP_MAX_ACCOUNTS];
     uint8_t oldCount = g_clipCount;
     bool oldValid = g_clipValid;
     uint8_t oldError = g_clipError;

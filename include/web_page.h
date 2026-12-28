@@ -264,7 +264,7 @@ function clipH(c,mini){
     let msg='等待数据';
     if(em==='not configured')msg='请填写 Management Key';
     else if(em.startsWith('auth'))msg='认证失败 / IP 被封禁';
-    else if(em.startsWith('no codex'))msg='没有 Codex 额度数据';
+    else if(em.startsWith('no codex')||em.startsWith('no credentials')||em.startsWith('no quota'))msg='没有可用的额度数据';
     else if(em.includes('network')||em.includes('credentials HTTP')||em.startsWith('bad api'))msg='网络错误，检查 API 地址';
     else if(em)msg=em;
     return `<div class=empty>${esc(msg)}</div>`;
