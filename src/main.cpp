@@ -14,7 +14,7 @@
 #include "secrets.h"
 #include "web_page.h"
 
-#define FW_VERSION "1.5.1"
+#define FW_VERSION "1.5.2"
 
 TFT_eSPI tft = TFT_eSPI();
 ESP8266WebServer server(80);
@@ -157,6 +157,8 @@ struct QuotaWindow {
 
 struct QuotaAccount {
   char provider[14];
+  char name[20];
+  char plan[24];
   uint8_t pct;
   uint8_t windowCount;
   QuotaWindow windows[2];
@@ -170,8 +172,6 @@ static time_t g_lastFetchEpoch = 0;
 static uint32_t g_nextFetchMs = 0;
 static uint32_t g_clipNextMs = 0;
 static uint32_t g_lastFooterMs = 0;
-static char g_footerLeft[32] = "";
-static char g_footerRight[32] = "";
 
 static void copyAscii(char* dst, size_t cap, const char* src, const char* fallback) {
   size_t n = 0;
@@ -193,6 +193,8 @@ static void copyAscii(char* dst, size_t cap, const char* src, const char* fallba
 static bool parseQuota(const String& body) {
   JsonDocument filter;
   filter["data"][0]["provider"] = true;
+  filter["data"][0]["name"] = true;
+  filter["data"][0]["plan"] = true;
   filter["data"][0]["windows"][0]["name"] = true;
   filter["data"][0]["windows"][0]["remaining"] = true;
   filter["data"][0]["windows"][0]["display"] = true;
@@ -211,6 +213,8 @@ static bool parseQuota(const String& body) {
     QuotaAccount& qa = tmp[count];
     memset(&qa, 0, sizeof(qa));
     copyAscii(qa.provider, sizeof(qa.provider), a["provider"] | "", "acct");
+    copyAscii(qa.name, sizeof(qa.name), a["name"] | "", "");
+    copyAscii(qa.plan, sizeof(qa.plan), a["plan"] | "", "");
 
     uint8_t wc = 0;
     int minPct = 101;
@@ -249,283 +253,321 @@ static bool parseQuota(const String& body) {
   return true;
 }
 
-// ---------------------------------------------------------------- clock
-static int g_timeW = 0;
-static int g_timeX = 0;
-static char g_clockHhmm[8] = "";
-static char g_clockSec[4] = "";
-static char g_clockDate[24] = "";
+// ---------------------------------------------------------------- magpie quota UI
+static const uint8_t QUOTA_MAX_ACCOUNTS = 4;
+static uint8_t g_quotaPage = 0;
+static uint32_t g_quotaPageMs = 0;
 
-static void drawClockString(const char* oldS, const char* newS, int x, int y,
-                            uint8_t font, uint16_t color) {
-  if (strcmp(oldS, newS) == 0) return;
-  int oldLen = strlen(oldS);
-  int newLen = strlen(newS);
-  bool sameShape = oldLen > 0 && oldLen == newLen;
-  if (sameShape) {
-    for (int i = 0; i < newLen; i++) {
-      char a[2] = {oldS[i], 0};
-      char b[2] = {newS[i], 0};
-      if (tft.textWidth(a, font) != tft.textWidth(b, font)) {
-        sameShape = false;
-        break;
-      }
-    }
+static void drawClipRing(int cx, int cy, int r, int ir, uint8_t pct, uint8_t font);
+
+static uint8_t magpieLowestPct() {
+  uint8_t low = 100;
+  for (uint8_t i = 0; i < g_accountCount; i++) {
+    if (g_accounts[i].pct < low) low = g_accounts[i].pct;
   }
-  tft.setTextDatum(TL_DATUM);
-  tft.setTextColor(color, C_BG);
-  if (!sameShape) {
-    int oldW = oldLen ? tft.textWidth(oldS, font) : 0;
-    int newW = tft.textWidth(newS, font);
-    int w = oldW > newW ? oldW : newW;
-    if (w > 0) tft.fillRect(x, y, w, tft.fontHeight(font), C_BG);
-    tft.drawString(newS, x, y, font);
-    return;
-  }
-  int cx = x;
-  for (int i = 0; i < newLen; i++) {
-    char b[2] = {newS[i], 0};
-    if (newS[i] != oldS[i]) tft.drawString(b, cx, y, font);
-    cx += tft.textWidth(b, font);
+  return low;
+}
+
+static uint16_t magpieStatusColor() {
+  if (!g_quotaValid) return g_lastHttpCode > 0 ? C_RED : C_AMBER;
+  return g_lastHttpCode == 200 ? C_GREEN : C_AMBER;
+}
+
+static void copyFit(char* dst, size_t cap, const char* src, int maxW, uint8_t font) {
+  copyStr(dst, cap, src ? src : "");
+  while (dst[0] && tft.textWidth(dst, font) > maxW) {
+    size_t n = strlen(dst);
+    if (n == 0) break;
+    dst[n - 1] = 0;
   }
 }
 
-static void drawClock(bool force) {
-  time_t now = time(nullptr);
-  if (now < 1600000000) return;
-
-  struct tm t;
-  localtime_r(&now, &t);
-
-  char hhmm[8];
-  snprintf(hhmm, sizeof(hhmm), "%02d:%02d", t.tm_hour, t.tm_min);
-  char sec[4];
-  snprintf(sec, sizeof(sec), "%02d", t.tm_sec);
-  static const char* wd[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
-  char date[20];
-  snprintf(date, sizeof(date), "%s %02d/%02d", wd[t.tm_wday], t.tm_mon + 1, t.tm_mday);
-
-  if (force) {
-    g_timeW = tft.textWidth("00:00", 7);
-    g_timeX = (SCREEN_W - g_timeW) / 2;
-    tft.fillRect(0, 0, SCREEN_W, CLOCK_H, C_BG);
-    tft.setTextDatum(TL_DATUM);
-    tft.setTextColor(C_TEXT, C_BG);
-    tft.drawString(hhmm, g_timeX, 4, 7);
-    tft.setTextColor(C_MUTED, C_BG);
-    tft.drawString(sec, g_timeX + g_timeW + 6, 28, 4);
-    tft.setTextDatum(TC_DATUM);
-    tft.drawString(date, SCREEN_W / 2, 56, 2);
-    tft.setTextDatum(TL_DATUM);
-    copyStr(g_clockHhmm, sizeof(g_clockHhmm), hhmm);
-    copyStr(g_clockSec, sizeof(g_clockSec), sec);
-    copyStr(g_clockDate, sizeof(g_clockDate), date);
-    return;
-  }
-
-  drawClockString(g_clockHhmm, hhmm, g_timeX, 4, 7, C_TEXT);
-  copyStr(g_clockHhmm, sizeof(g_clockHhmm), hhmm);
-  drawClockString(g_clockSec, sec, g_timeX + g_timeW + 6, 28, 4, C_MUTED);
-  copyStr(g_clockSec, sizeof(g_clockSec), sec);
-
-  if (strcmp(g_clockDate, date) != 0) {
-    tft.fillRect(SCREEN_W / 2 - 70, 54, 140, 18, C_BG);
-    tft.setTextDatum(TC_DATUM);
-    tft.setTextColor(C_MUTED, C_BG);
-    tft.drawString(date, SCREEN_W / 2, 56, 2);
-    tft.setTextDatum(TL_DATUM);
-    copyStr(g_clockDate, sizeof(g_clockDate), date);
+static void drawSignalBars() {
+  bool conn = WiFi.status() == WL_CONNECTED;
+  int rssi = conn ? WiFi.RSSI() : -127;
+  uint8_t bars = 0;
+  if (rssi > -85) bars = 1;
+  if (rssi > -75) bars = 2;
+  if (rssi > -65) bars = 3;
+  if (rssi > -55) bars = 4;
+  uint16_t sig = bars >= 3 ? C_GREEN : (bars == 2 ? C_AMBER : C_RED);
+  for (uint8_t i = 0; i < 4; i++) {
+    int h = 3 + i * 2;
+    tft.fillRect(8 + i * 5, 233 - h, 3, h, i < bars ? sig : C_LINE);
   }
 }
 
-static void drawClockPlaceholder() {
-  g_timeW = tft.textWidth("00:00", 7);
-  g_timeX = (SCREEN_W - g_timeW) / 2;
-  tft.fillRect(0, 0, SCREEN_W, CLOCK_H, C_BG);
-  tft.setTextDatum(TL_DATUM);
-  tft.setTextColor(tft.color565(58, 70, 88), C_BG);
-  tft.drawString("--:--", g_timeX, 4, 7);
-  tft.setTextDatum(TC_DATUM);
+static void magpieClockText(char* out, size_t cap) {
+  if (g_lastFetchEpoch > 0) {
+    struct tm t;
+    localtime_r(&g_lastFetchEpoch, &t);
+    snprintf(out, cap, "%02d:%02d", t.tm_hour, t.tm_min);
+  } else {
+    snprintf(out, cap, "--:--");
+  }
+}
+
+static char g_magClockTxt[8] = "";
+
+static void drawMagpieClock(bool force) {
+  char upd[8];
+  magpieClockText(upd, sizeof(upd));
+  if (!force && strcmp(upd, g_magClockTxt) == 0) return;
+  tft.fillRect(170, 2, SCREEN_W - 170, 28, C_BG);
+  tft.drawCircle(182, 17, 6, C_MUTED);
+  tft.drawLine(182, 17, 182, 13, C_MUTED);
+  tft.drawLine(182, 17, 185, 18, C_MUTED);
+  tft.setTextDatum(TR_DATUM);
   tft.setTextColor(C_MUTED, C_BG);
-  tft.drawString("waiting NTP", SCREEN_W / 2, 56, 2);
+  tft.drawString(upd, SCREEN_W - 8, 8, 2);
   tft.setTextDatum(TL_DATUM);
-  g_clockHhmm[0] = 0;
-  g_clockSec[0] = 0;
-  g_clockDate[0] = 0;
+  copyStr(g_magClockTxt, sizeof(g_magClockTxt), upd);
 }
 
-static void drawClockOrPlaceholder(bool force) {
-  if (time(nullptr) < 1600000000) {
-    if (force) drawClockPlaceholder();
+static void magpieStatusText(char* sub, size_t cap, uint16_t& color) {
+  if (!g_quotaValid || g_accountCount == 0) {
+    if (g_apMode || WiFi.status() != WL_CONNECTED) copyStr(sub, cap, "NO WIFI");
+    else if (g_lastHttpCode > 0 && g_lastHttpCode != 200) snprintf(sub, cap, "MAGPIE HTTP %d", g_lastHttpCode);
+    else if (g_lastHttpCode == 200) copyStr(sub, cap, "NO QUOTA DATA");
+    else copyStr(sub, cap, "WAITING FOR QUOTA");
+    color = magpieStatusColor();
     return;
   }
-  drawClock(force);
+  snprintf(sub, cap, "%u ACCOUNT%s | LOW %u%%",
+           (unsigned)g_accountCount, g_accountCount == 1 ? "" : "S",
+           (unsigned)magpieLowestPct());
+  color = g_lastHttpCode == 200 ? C_MUTED : magpieStatusColor();
 }
 
-static void clockTick() {
-  drawClock(false);
+static char g_magSubCache[40] = "";
+static uint16_t g_magSubColor = 0;
+static uint16_t g_magDotColor = 0;
+static bool g_magHeadReady = false;
+
+static void drawMagpieHeader(bool force) {
+  char sub[36];
+  uint16_t subColor = C_MUTED;
+  magpieStatusText(sub, sizeof(sub), subColor);
+  uint16_t dotColor = magpieStatusColor();
+
+  if (!force && g_magHeadReady && dotColor == g_magDotColor &&
+      subColor == g_magSubColor && strcmp(sub, g_magSubCache) == 0) {
+    drawMagpieClock(false);
+    return;
+  }
+
+  tft.fillRect(0, 0, SCREEN_W, 40, C_BG);
+  tft.fillCircle(11, 16, 4, dotColor);
+
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(C_GREEN, C_BG);
+  tft.drawString("MAGPIE", 22, 1, 4);
+  int titleEnd = 22 + tft.textWidth("MAGPIE", 4) + 4;
+  tft.setTextColor(C_TEXT, C_BG);
+  tft.drawString("QUOTA", titleEnd, 13, 2);
+
+  drawMagpieClock(true);
+
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(subColor, C_BG);
+  tft.drawString(sub, 22, 29, 1);
+  tft.drawFastHLine(0, 40, SCREEN_W, C_LINE);
+
+  copyStr(g_magSubCache, sizeof(g_magSubCache), sub);
+  g_magSubColor = subColor;
+  g_magDotColor = dotColor;
+  g_magHeadReady = true;
 }
 
-// ---------------------------------------------------------------- footer / accounts
+static char g_magFootL[24] = "";
+static char g_magFootR[24] = "";
+static uint8_t g_magFootBars = 255;
+static bool g_magFootReady = false;
+
+static void drawMagpieFooter(bool force) {
+  bool conn = WiFi.status() == WL_CONNECTED;
+  int rssi = conn ? WiFi.RSSI() : -127;
+  uint8_t bars = 0;
+  if (rssi > -85) bars = 1;
+  if (rssi > -75) bars = 2;
+  if (rssi > -65) bars = 3;
+  if (rssi > -55) bars = 4;
+
+  char left[20];
+  if (g_apMode) snprintf(left, sizeof(left), "AP MODE");
+  else if (conn) snprintf(left, sizeof(left), "%d dBm", rssi);
+  else snprintf(left, sizeof(left), "NO WIFI");
+
+  char right[24];
+  uint8_t pages = g_quotaValid && g_accountCount > 0 ? (g_accountCount + 2) / 3 : 1;
+  if (pages < 1) pages = 1;
+  if (g_quotaValid && g_accountCount > 0 && pages > 1) {
+    if (g_quotaPage >= pages) g_quotaPage = 0;
+    snprintf(right, sizeof(right), "P%u/%u %uM", (unsigned)(g_quotaPage + 1), (unsigned)pages,
+             (unsigned)((cfg.refreshSec + 30) / 60));
+  } else {
+    snprintf(right, sizeof(right), "EVERY %uM", (unsigned)((cfg.refreshSec + 30) / 60));
+  }
+
+  if (!force && g_magFootReady && bars == g_magFootBars &&
+      strcmp(left, g_magFootL) == 0 && strcmp(right, g_magFootR) == 0) return;
+
+  if (!force) tft.fillRect(0, 222, SCREEN_W, 18, C_BG);
+  tft.fillRect(0, 221, SCREEN_W, 1, C_LINE);
+  drawSignalBars();
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(C_MUTED, C_BG);
+  tft.drawString(left, 32, 226, 1);
+  tft.setTextDatum(TR_DATUM);
+  tft.drawString(right, SCREEN_W - 8, 226, 1);
+  tft.setTextDatum(TL_DATUM);
+
+  copyStr(g_magFootL, sizeof(g_magFootL), left);
+  copyStr(g_magFootR, sizeof(g_magFootR), right);
+  g_magFootBars = bars;
+  g_magFootReady = true;
+}
+
 static void drawFooter() {
   if (g_screen != SCREEN_PLUGIN) return;
   if (strcmp(cfg.plugin, "clip") == 0) return;
+  drawMagpieFooter(false);
+}
 
-  char left[28];
-  if (g_apMode) {
-    snprintf(left, sizeof(left), "AP 192.168.4.1");
-  } else if (WiFi.status() == WL_CONNECTED) {
-    snprintf(left, sizeof(left), "WiFi %d dBm", WiFi.RSSI());
-  } else {
-    snprintf(left, sizeof(left), "WiFi lost");
-  }
+static void drawMagpieEmpty() {
+  tft.drawArc(120, 112, 32, 28, 0, 360, C_LINE, C_BG, true);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(C_AMBER, C_BG);
+  tft.drawString("!", 120, 110, 4);
 
-  char right[28];
-  if (g_quotaValid && g_lastFetchEpoch > 0) {
-    struct tm t;
-    localtime_r(&g_lastFetchEpoch, &t);
-    snprintf(right, sizeof(right), "upd %02d:%02d", t.tm_hour, t.tm_min);
-  } else if (g_quotaValid) {
-    snprintf(right, sizeof(right), "updated");
+  const char* title = "WAITING FOR QUOTA";
+  const char* msg = "LOADING FROM MAGPIE";
+  if (g_apMode || WiFi.status() != WL_CONNECTED) {
+    title = "NO WIFI";
+    msg = "WAITING FOR NETWORK";
+  } else if (g_lastHttpCode == 401 || g_lastHttpCode == 403) {
+    title = "MAGPIE AUTH FAILED";
+    msg = "CHECK API KEY IN CONSOLE";
+  } else if (g_lastHttpCode == 200) {
+    msg = "NO QUOTA DATA";
   } else if (g_lastHttpCode > 0) {
-    snprintf(right, sizeof(right), "HTTP %d", g_lastHttpCode);
-  } else if (WiFi.status() == WL_CONNECTED) {
-    snprintf(right, sizeof(right), "fetching...");
-  } else {
-    snprintf(right, sizeof(right), "no net");
+    title = "MAGPIE OFFLINE";
+    msg = "QUOTA ENDPOINT UNREACHABLE";
   }
-
-  if (strcmp(left, g_footerLeft) != 0) {
-    tft.fillRect(8, FOOTER_Y - 2, 120, 12, C_BG);
-    tft.setTextDatum(TL_DATUM);
-    tft.setTextColor(C_MUTED, C_BG);
-    tft.drawString(left, 8, FOOTER_Y, 1);
-    copyStr(g_footerLeft, sizeof(g_footerLeft), left);
-  }
-  if (strcmp(right, g_footerRight) != 0) {
-    tft.fillRect(128, FOOTER_Y - 2, SCREEN_W - 8 - 128, 12, C_BG);
-    tft.setTextDatum(TR_DATUM);
-    tft.setTextColor(C_MUTED, C_BG);
-    tft.drawString(right, SCREEN_W - 8, FOOTER_Y, 1);
-    tft.setTextDatum(TL_DATUM);
-    copyStr(g_footerRight, sizeof(g_footerRight), right);
-  }
-}
-
-static void drawQuotaPct(uint8_t pct, int y) {
-  char pctTxt[8];
-  snprintf(pctTxt, sizeof(pctTxt), "%u%%", (unsigned)pct);
-  tft.fillRect(SCREEN_W - 8 - 66, y, 66, tft.fontHeight(4), C_BG);
-  tft.setTextDatum(TR_DATUM);
-  tft.setTextColor(pctColor(pct), C_BG);
-  tft.drawString(pctTxt, SCREEN_W - 8, y, 4);
-  tft.setTextDatum(TL_DATUM);
-}
-
-static void drawQuotaAmount(const char* amount, int wy) {
-  tft.fillRect(SCREEN_W - 8 - 120, wy, 120, 10, C_BG);
-  tft.setTextDatum(TR_DATUM);
   tft.setTextColor(C_TEXT, C_BG);
-  tft.drawString(amount, SCREEN_W - 8, wy, 1);
+  tft.drawString(title, 120, 170, 2);
+  tft.setTextColor(C_MUTED, C_BG);
+  tft.drawString(msg, 120, 188, 1);
+
+  char host[32];
+  const char* p = strstr(cfg.magpieUrl, "://");
+  p = p ? p + 3 : cfg.magpieUrl;
+  size_t n = 0;
+  while (*p && *p != '/' && n + 1 < sizeof(host)) host[n++] = *p++;
+  host[n] = 0;
+  if (host[0]) {
+    tft.setTextColor(C_GREEN, C_BG);
+    tft.drawString(host, 120, 201, 1);
+  }
   tft.setTextDatum(TL_DATUM);
 }
 
-static void drawQuotaBar(uint8_t pct, int wy) {
-  int by = wy + 10;
-  tft.fillRect(8, by, SCREEN_W - 16, 5, C_PANEL);
-  int fillW = (SCREEN_W - 16) * (int)pct / 100;
-  if (fillW > 0) tft.fillRect(8, by, fillW, 5, pctColor(pct));
-}
-
-static void drawAccount(const QuotaAccount& a, int y) {
-  tft.fillRect(0, y, SCREEN_W, 60, C_BG);
-
+static void drawMagpieName(const QuotaAccount& a, int x, int nameY, int maxW,
+                           uint8_t font, int pillY, int pillH, int pillMaxW) {
+  char name[24];
+  copyFit(name, sizeof(name), a.name[0] ? a.name : a.provider, maxW, font);
   tft.setTextDatum(TL_DATUM);
-  tft.setTextColor(C_TEXT, C_BG);
-  tft.drawString(a.provider, 8, y, 4);
-  drawQuotaPct(a.pct, y);
+  tft.setTextColor(C_TEXT, C_PANEL);
+  tft.drawString(name, x, nameY, font);
 
-  for (uint8_t i = 0; i < a.windowCount; i++) {
-    const QuotaWindow& w = a.windows[i];
-    int wy = y + 28 + (int)i * 17;
-
-    tft.setTextDatum(TL_DATUM);
-    tft.setTextColor(C_MUTED, C_BG);
-    tft.drawString(w.label, 8, wy, 1);
-    drawQuotaAmount(w.amount, wy);
-    drawQuotaBar(w.pct, wy);
+  char rawPlan[24];
+  copyStr(rawPlan, sizeof(rawPlan), a.plan[0] ? a.plan : "MAGPIE");
+  for (size_t i = 0; rawPlan[i]; i++) {
+    if (rawPlan[i] >= 'a' && rawPlan[i] <= 'z') rawPlan[i] -= 32;
   }
+  char plan[24];
+  copyFit(plan, sizeof(plan), rawPlan, pillMaxW, 1);
+  int pw = tft.textWidth(plan, 1) + 10;
+  tft.fillRoundRect(x, pillY, pw, pillH, pillH / 2, C_LINE);
+  tft.setTextColor(C_MUTED, C_LINE);
+  tft.drawString(plan, x + 5, pillY + (pillH - 8) / 2, 1);
 }
 
-static QuotaAccount g_drawnAccounts[2];
-static uint8_t g_drawnShown = 0;
-static bool g_drawnReady = false;
+static void drawMagpieAccount(const QuotaAccount& a, int y, uint8_t layout) {
+  int h = layout == 0 ? 86 : (layout == 1 ? 56 : 168);
+  uint16_t accent = pctColor(a.pct);
+  tft.fillRoundRect(4, y, SCREEN_W - 8, h, 10, C_PANEL);
+  int accentInset = layout == 1 ? 10 : 14;
+  tft.fillRoundRect(4, y + accentInset, 4, h - accentInset * 2, 2, accent);
 
-static bool quotaStructureSame(uint8_t n) {
-  if (!g_drawnReady || g_drawnShown != n) return false;
-  for (uint8_t i = 0; i < n; i++) {
-    const QuotaAccount& a = g_accounts[i];
-    const QuotaAccount& b = g_drawnAccounts[i];
-    if (strcmp(a.provider, b.provider) != 0 || a.windowCount != b.windowCount) return false;
-    for (uint8_t j = 0; j < a.windowCount; j++) {
-      if (strcmp(a.windows[j].label, b.windows[j].label) != 0) return false;
-    }
-  }
-  return true;
-}
-
-static void renderQuotaArea(bool force) {
-  if (force) {
-    g_footerLeft[0] = 0;
-    g_footerRight[0] = 0;
-  }
-  bool hasData = g_quotaValid && g_accountCount > 0;
-
-  if (!hasData) {
-    if (force || g_drawnReady) {
-      tft.fillRect(0, 73, SCREEN_W, 208 - 73, C_BG);
-      tft.drawFastHLine(0, DIV_Y, SCREEN_W, C_LINE);
-      tft.setTextDatum(MC_DATUM);
-      tft.setTextColor(C_MUTED, C_BG);
-      tft.drawString("Loading quota...", SCREEN_W / 2, 142, 2);
-      tft.setTextDatum(TL_DATUM);
-      g_drawnReady = false;
-      g_drawnShown = 0;
-    }
-    drawFooter();
-    return;
-  }
-
-  uint8_t n = g_accountCount > 2 ? 2 : g_accountCount;
-  if (force || !quotaStructureSame(n)) {
-    tft.fillRect(0, 73, SCREEN_W, 208 - 73, C_BG);
-    tft.drawFastHLine(0, DIV_Y, SCREEN_W, C_LINE);
-    int y = (n == 1) ? 112 : 82;
-    for (uint8_t i = 0; i < n; i++) {
-      drawAccount(g_accounts[i], y);
-      y += 64;
-    }
-    for (uint8_t i = 0; i < n; i++) g_drawnAccounts[i] = g_accounts[i];
-    g_drawnShown = n;
-    g_drawnReady = true;
+  if (layout == 2) {
+    drawMagpieName(a, 14, y + 12, SCREEN_W - 28, 4, y + 44, 16, 110);
+  } else if (layout == 1) {
+    drawMagpieName(a, 14, y + 8, 118, 2, y + 26, 12, 108);
   } else {
-    int y = (n == 1) ? 112 : 82;
-    for (uint8_t i = 0; i < n; i++) {
-      const QuotaAccount& a = g_accounts[i];
-      const QuotaAccount& b = g_drawnAccounts[i];
-      if (a.pct != b.pct) drawQuotaPct(a.pct, y);
-      for (uint8_t j = 0; j < a.windowCount && j < 2; j++) {
-        int wy = y + 28 + (int)j * 17;
-        if (strcmp(a.windows[j].amount, b.windows[j].amount) != 0)
-          drawQuotaAmount(a.windows[j].amount, wy);
-        if (a.windows[j].pct != b.windows[j].pct)
-          drawQuotaBar(a.windows[j].pct, wy);
-      }
-      g_drawnAccounts[i] = a;
-      y += 64;
+    drawMagpieName(a, 14, y + 11, 104, 2, y + 30, 13, 100);
+  }
+
+  int cx1, cx2, cy, r, ir, amtY, maxW;
+  uint8_t font;
+  if (layout == 2) {
+    r = 38; ir = 30; cy = y + 112; font = 4;
+    cx1 = 80; cx2 = 160; amtY = y + 153; maxW = 76;
+  } else if (layout == 1) {
+    r = 16; ir = 11; cy = y + 27; font = 1;
+    cx1 = 158; cx2 = 207; amtY = y + 44; maxW = 44;
+  } else {
+    r = 24; ir = 17; cy = y + 47; font = 2;
+    cx1 = 151; cx2 = 207; amtY = y + 73; maxW = 54;
+  }
+
+  for (uint8_t i = 0; i < a.windowCount && i < 2; i++) {
+    int cx = i == 0 ? cx1 : cx2;
+    char label[24];
+    copyFit(label, sizeof(label), a.windows[i].label, maxW, 1);
+    tft.setTextDatum(TC_DATUM);
+    tft.setTextColor(C_MUTED, C_PANEL);
+    tft.drawString(label, cx, cy - r - 10, 1);
+    drawClipRing(cx, cy, r, ir, a.windows[i].pct, font);
+    if (a.windows[i].amount[0]) {
+      char amount[20];
+      copyFit(amount, sizeof(amount), a.windows[i].amount, maxW, 1);
+      tft.setTextDatum(TC_DATUM);
+      tft.setTextColor(C_MUTED, C_PANEL);
+      tft.drawString(amount, cx, amtY, 1);
     }
   }
-  drawFooter();
+  tft.setTextDatum(TL_DATUM);
+}
+
+static void renderMagpieScreen() {
+  tft.fillScreen(C_BG);
+  g_quotaPageMs = millis();
+  g_magHeadReady = false;
+  g_magFootReady = false;
+  g_magClockTxt[0] = 0;
+  drawMagpieHeader(true);
+
+  if (!g_quotaValid || g_accountCount == 0) {
+    drawMagpieEmpty();
+  } else {
+    uint8_t pages = (g_accountCount + 2) / 3;
+    if (g_quotaPage >= pages) g_quotaPage = 0;
+    uint8_t start = g_quotaPage * 3;
+    uint8_t n = g_accountCount - start;
+    if (n > 3) n = 3;
+    if (n == 1) {
+      drawMagpieAccount(g_accounts[start], 46, 2);
+    } else if (n == 2) {
+      drawMagpieAccount(g_accounts[start], 42, 0);
+      drawMagpieAccount(g_accounts[start + 1], 132, 0);
+    } else {
+      drawMagpieAccount(g_accounts[start], 42, 1);
+      drawMagpieAccount(g_accounts[start + 1], 102, 1);
+      drawMagpieAccount(g_accounts[start + 2], 162, 1);
+    }
+  }
+  drawMagpieFooter(true);
 }
 
 // ---------------------------------------------------------------- plugins
@@ -540,20 +582,33 @@ struct PluginDef {
 static const PluginDef* g_active = nullptr;
 
 static void pluginBothEnter() {
-  tft.fillScreen(C_BG);
-  drawClockOrPlaceholder(true);
-  renderQuotaArea(true);
+  g_quotaPage = 0;
+  renderMagpieScreen();
 }
-static void pluginBothTick(uint32_t) { clockTick(); }
-static void pluginBothQuota() { renderQuotaArea(false); }
+static void pluginBothTick(uint32_t ms) {
+  drawMagpieHeader(false);
+  drawMagpieFooter(false);
+  if (g_quotaValid && g_accountCount > 3) {
+    if (ms - g_quotaPageMs >= 8000) {
+      g_quotaPageMs = ms;
+      uint8_t pages = (g_accountCount + 2) / 3;
+      g_quotaPage++;
+      if (g_quotaPage >= pages) g_quotaPage = 0;
+      renderMagpieScreen();
+    }
+  } else {
+    g_quotaPage = 0;
+  }
+}
+static void pluginBothQuota() { renderMagpieScreen(); }
 
 static void pluginClipEnter();
 static void pluginClipTick(uint32_t);
 static void pluginClipQuota();
 
 static const PluginDef PLUGINS[] = {
-  {"both", "时钟 + 额度", pluginBothEnter, pluginBothTick, pluginBothQuota},
-  {"clip", "CLI Proxy",  pluginClipEnter, pluginClipTick, pluginClipQuota},
+  {"both", "Magpie Quota", pluginBothEnter, pluginBothTick, pluginBothQuota},
+  {"clip", "CLI Proxy",    pluginClipEnter, pluginClipTick, pluginClipQuota},
 };
 static const uint8_t PLUGIN_COUNT = sizeof(PLUGINS) / sizeof(PLUGINS[0]);
 
@@ -1770,16 +1825,7 @@ static void drawClipFooter() {
 
   bool conn = WiFi.status() == WL_CONNECTED;
   int rssi = conn ? WiFi.RSSI() : -127;
-  uint8_t bars = 0;
-  if (rssi > -85) bars = 1;
-  if (rssi > -75) bars = 2;
-  if (rssi > -65) bars = 3;
-  if (rssi > -55) bars = 4;
-  uint16_t sig = bars >= 3 ? C_GREEN : (bars == 2 ? C_AMBER : C_RED);
-  for (uint8_t i = 0; i < 4; i++) {
-    int h = 3 + i * 2;
-    tft.fillRect(8 + i * 5, 233 - h, 3, h, i < bars ? sig : C_LINE);
-  }
+  drawSignalBars();
 
   char left[20];
   if (g_apMode) snprintf(left, sizeof(left), "AP MODE");

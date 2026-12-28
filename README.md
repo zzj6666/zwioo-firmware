@@ -5,7 +5,7 @@ ZWIOO 是给 240×240 小电视（ESP8266EX + ST7789）做的自定义固件，�
 ## 功能
 
 - 显示插件：
-  - **时钟 + 额度**：NTP 时钟 + magpie 额度（支持 HTTP / HTTPS）
+  - **Magpie Quota**：magpie 额度（支持 HTTP / HTTPS），与 CLI Proxy 相同的卡片/圆环界面
   - **CLI Proxy**：设备直连 CLIProxyAPI（HTTPS），支持 Codex、Claude、Gemini CLI、Antigravity、Kimi / Kimi AI、OpenCode Go、Grok / xAI、Copilot 等服务的额度显示；最多 6 个账号，超过 3 个自动分页轮播
 - 网页控制台（`http://<设备IP>/`）：
   - 显示插件切换
