@@ -13,7 +13,7 @@
 #include "secrets.h"
 #include "web_page.h"
 
-#define FW_VERSION "1.3.4"
+#define FW_VERSION "1.3.5"
 
 TFT_eSPI tft = TFT_eSPI();
 ESP8266WebServer server(80);
@@ -167,6 +167,8 @@ static time_t g_lastFetchEpoch = 0;
 static uint32_t g_nextFetchMs = 0;
 static uint32_t g_clipNextMs = 0;
 static uint32_t g_lastFooterMs = 0;
+static char g_footerLeft[32] = "";
+static char g_footerRight[32] = "";
 
 static void copyAscii(char* dst, size_t cap, const char* src, const char* fallback) {
   size_t n = 0;
@@ -247,9 +249,43 @@ static bool parseQuota(const String& body) {
 // ---------------------------------------------------------------- clock
 static int g_timeW = 0;
 static int g_timeX = 0;
-static int lastSec = -1;
-static int lastMin = -1;
-static int lastDay = -1;
+static char g_clockHhmm[8] = "";
+static char g_clockSec[4] = "";
+static char g_clockDate[24] = "";
+
+static void drawClockString(const char* oldS, const char* newS, int x, int y,
+                            uint8_t font, uint16_t color) {
+  if (strcmp(oldS, newS) == 0) return;
+  int oldLen = strlen(oldS);
+  int newLen = strlen(newS);
+  bool sameShape = oldLen > 0 && oldLen == newLen;
+  if (sameShape) {
+    for (int i = 0; i < newLen; i++) {
+      char a[2] = {oldS[i], 0};
+      char b[2] = {newS[i], 0};
+      if (tft.textWidth(a, font) != tft.textWidth(b, font)) {
+        sameShape = false;
+        break;
+      }
+    }
+  }
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(color, C_BG);
+  if (!sameShape) {
+    int oldW = oldLen ? tft.textWidth(oldS, font) : 0;
+    int newW = tft.textWidth(newS, font);
+    int w = oldW > newW ? oldW : newW;
+    if (w > 0) tft.fillRect(x, y, w, tft.fontHeight(font), C_BG);
+    tft.drawString(newS, x, y, font);
+    return;
+  }
+  int cx = x;
+  for (int i = 0; i < newLen; i++) {
+    char b[2] = {newS[i], 0};
+    if (newS[i] != oldS[i]) tft.drawString(b, cx, y, font);
+    cx += tft.textWidth(b, font);
+  }
+}
 
 static void drawClock(bool force) {
   time_t now = time(nullptr);
@@ -278,17 +314,24 @@ static void drawClock(bool force) {
     tft.setTextDatum(TC_DATUM);
     tft.drawString(date, SCREEN_W / 2, 56, 2);
     tft.setTextDatum(TL_DATUM);
-    lastSec = t.tm_sec;
-    lastMin = t.tm_min;
-    lastDay = t.tm_mday;
+    copyStr(g_clockHhmm, sizeof(g_clockHhmm), hhmm);
+    copyStr(g_clockSec, sizeof(g_clockSec), sec);
+    copyStr(g_clockDate, sizeof(g_clockDate), date);
     return;
   }
 
-  if (t.tm_sec != lastSec) {
-    lastSec = t.tm_sec;
-    tft.setTextDatum(TL_DATUM);
+  drawClockString(g_clockHhmm, hhmm, g_timeX, 4, 7, C_TEXT);
+  copyStr(g_clockHhmm, sizeof(g_clockHhmm), hhmm);
+  drawClockString(g_clockSec, sec, g_timeX + g_timeW + 6, 28, 4, C_MUTED);
+  copyStr(g_clockSec, sizeof(g_clockSec), sec);
+
+  if (strcmp(g_clockDate, date) != 0) {
+    tft.fillRect(SCREEN_W / 2 - 70, 54, 140, 18, C_BG);
+    tft.setTextDatum(TC_DATUM);
     tft.setTextColor(C_MUTED, C_BG);
-    tft.drawString(sec, g_timeX + g_timeW + 6, 28, 4);
+    tft.drawString(date, SCREEN_W / 2, 56, 2);
+    tft.setTextDatum(TL_DATUM);
+    copyStr(g_clockDate, sizeof(g_clockDate), date);
   }
 }
 
@@ -303,6 +346,9 @@ static void drawClockPlaceholder() {
   tft.setTextColor(C_MUTED, C_BG);
   tft.drawString("waiting NTP", SCREEN_W / 2, 56, 2);
   tft.setTextDatum(TL_DATUM);
+  g_clockHhmm[0] = 0;
+  g_clockSec[0] = 0;
+  g_clockDate[0] = 0;
 }
 
 static void drawClockOrPlaceholder(bool force) {
@@ -314,21 +360,13 @@ static void drawClockOrPlaceholder(bool force) {
 }
 
 static void clockTick() {
-  time_t now = time(nullptr);
-  if (now < 1600000000) return;
-  struct tm t;
-  localtime_r(&now, &t);
-  if (t.tm_min != lastMin || t.tm_mday != lastDay) drawClock(true);
-  else drawClock(false);
+  drawClock(false);
 }
 
 // ---------------------------------------------------------------- footer / accounts
 static void drawFooter() {
   if (g_screen != SCREEN_PLUGIN) return;
   if (strcmp(cfg.plugin, "clip") == 0) return;
-  tft.fillRect(0, 208, SCREEN_W, SCREEN_H - 208, C_BG);
-  tft.setTextDatum(TL_DATUM);
-  tft.setTextColor(C_MUTED, C_BG);
 
   char left[28];
   if (g_apMode) {
@@ -338,7 +376,6 @@ static void drawFooter() {
   } else {
     snprintf(left, sizeof(left), "WiFi lost");
   }
-  tft.drawString(left, 8, FOOTER_Y, 1);
 
   char right[28];
   if (g_quotaValid && g_lastFetchEpoch > 0) {
@@ -354,9 +391,47 @@ static void drawFooter() {
   } else {
     snprintf(right, sizeof(right), "no net");
   }
+
+  if (strcmp(left, g_footerLeft) != 0) {
+    tft.fillRect(8, FOOTER_Y - 2, 120, 12, C_BG);
+    tft.setTextDatum(TL_DATUM);
+    tft.setTextColor(C_MUTED, C_BG);
+    tft.drawString(left, 8, FOOTER_Y, 1);
+    copyStr(g_footerLeft, sizeof(g_footerLeft), left);
+  }
+  if (strcmp(right, g_footerRight) != 0) {
+    tft.fillRect(128, FOOTER_Y - 2, SCREEN_W - 8 - 128, 12, C_BG);
+    tft.setTextDatum(TR_DATUM);
+    tft.setTextColor(C_MUTED, C_BG);
+    tft.drawString(right, SCREEN_W - 8, FOOTER_Y, 1);
+    tft.setTextDatum(TL_DATUM);
+    copyStr(g_footerRight, sizeof(g_footerRight), right);
+  }
+}
+
+static void drawQuotaPct(uint8_t pct, int y) {
+  char pctTxt[8];
+  snprintf(pctTxt, sizeof(pctTxt), "%u%%", (unsigned)pct);
+  tft.fillRect(SCREEN_W - 8 - 66, y, 66, tft.fontHeight(4), C_BG);
   tft.setTextDatum(TR_DATUM);
-  tft.drawString(right, SCREEN_W - 8, FOOTER_Y, 1);
+  tft.setTextColor(pctColor(pct), C_BG);
+  tft.drawString(pctTxt, SCREEN_W - 8, y, 4);
   tft.setTextDatum(TL_DATUM);
+}
+
+static void drawQuotaAmount(const char* amount, int wy) {
+  tft.fillRect(SCREEN_W - 8 - 120, wy, 120, 10, C_BG);
+  tft.setTextDatum(TR_DATUM);
+  tft.setTextColor(C_TEXT, C_BG);
+  tft.drawString(amount, SCREEN_W - 8, wy, 1);
+  tft.setTextDatum(TL_DATUM);
+}
+
+static void drawQuotaBar(uint8_t pct, int wy) {
+  int by = wy + 10;
+  tft.fillRect(8, by, SCREEN_W - 16, 5, C_PANEL);
+  int fillW = (SCREEN_W - 16) * (int)pct / 100;
+  if (fillW > 0) tft.fillRect(8, by, fillW, 5, pctColor(pct));
 }
 
 static void drawAccount(const QuotaAccount& a, int y) {
@@ -365,47 +440,85 @@ static void drawAccount(const QuotaAccount& a, int y) {
   tft.setTextDatum(TL_DATUM);
   tft.setTextColor(C_TEXT, C_BG);
   tft.drawString(a.provider, 8, y, 4);
-
-  char pct[8];
-  snprintf(pct, sizeof(pct), "%u%%", (unsigned)a.pct);
-  tft.setTextDatum(TR_DATUM);
-  tft.setTextColor(pctColor(a.pct), C_BG);
-  tft.drawString(pct, SCREEN_W - 8, y, 4);
-  tft.setTextDatum(TL_DATUM);
+  drawQuotaPct(a.pct, y);
 
   for (uint8_t i = 0; i < a.windowCount; i++) {
     const QuotaWindow& w = a.windows[i];
     int wy = y + 28 + (int)i * 17;
 
+    tft.setTextDatum(TL_DATUM);
     tft.setTextColor(C_MUTED, C_BG);
     tft.drawString(w.label, 8, wy, 1);
-
-    tft.setTextDatum(TR_DATUM);
-    tft.setTextColor(C_TEXT, C_BG);
-    tft.drawString(w.amount, SCREEN_W - 8, wy, 1);
-    tft.setTextDatum(TL_DATUM);
-
-    int by = wy + 10;
-    tft.fillRect(8, by, SCREEN_W - 16, 5, C_PANEL);
-    int fillW = (SCREEN_W - 16) * (int)w.pct / 100;
-    if (fillW > 0) tft.fillRect(8, by, fillW, 5, pctColor(w.pct));
+    drawQuotaAmount(w.amount, wy);
+    drawQuotaBar(w.pct, wy);
   }
 }
 
-static void renderQuotaArea() {
-  tft.fillRect(0, 73, SCREEN_W, 208 - 73, C_BG);
-  tft.drawFastHLine(0, DIV_Y, SCREEN_W, C_LINE);
+static QuotaAccount g_drawnAccounts[2];
+static uint8_t g_drawnShown = 0;
+static bool g_drawnReady = false;
 
-  if (!g_quotaValid || g_accountCount == 0) {
-    tft.setTextDatum(MC_DATUM);
-    tft.setTextColor(C_MUTED, C_BG);
-    tft.drawString("Loading quota...", SCREEN_W / 2, 142, 2);
-    tft.setTextDatum(TL_DATUM);
-  } else {
-    int n = g_accountCount > 2 ? 2 : g_accountCount;
+static bool quotaStructureSame(uint8_t n) {
+  if (!g_drawnReady || g_drawnShown != n) return false;
+  for (uint8_t i = 0; i < n; i++) {
+    const QuotaAccount& a = g_accounts[i];
+    const QuotaAccount& b = g_drawnAccounts[i];
+    if (strcmp(a.provider, b.provider) != 0 || a.windowCount != b.windowCount) return false;
+    for (uint8_t j = 0; j < a.windowCount; j++) {
+      if (strcmp(a.windows[j].label, b.windows[j].label) != 0) return false;
+    }
+  }
+  return true;
+}
+
+static void renderQuotaArea(bool force) {
+  if (force) {
+    g_footerLeft[0] = 0;
+    g_footerRight[0] = 0;
+  }
+  bool hasData = g_quotaValid && g_accountCount > 0;
+
+  if (!hasData) {
+    if (force || g_drawnReady) {
+      tft.fillRect(0, 73, SCREEN_W, 208 - 73, C_BG);
+      tft.drawFastHLine(0, DIV_Y, SCREEN_W, C_LINE);
+      tft.setTextDatum(MC_DATUM);
+      tft.setTextColor(C_MUTED, C_BG);
+      tft.drawString("Loading quota...", SCREEN_W / 2, 142, 2);
+      tft.setTextDatum(TL_DATUM);
+      g_drawnReady = false;
+      g_drawnShown = 0;
+    }
+    drawFooter();
+    return;
+  }
+
+  uint8_t n = g_accountCount > 2 ? 2 : g_accountCount;
+  if (force || !quotaStructureSame(n)) {
+    tft.fillRect(0, 73, SCREEN_W, 208 - 73, C_BG);
+    tft.drawFastHLine(0, DIV_Y, SCREEN_W, C_LINE);
     int y = (n == 1) ? 112 : 82;
-    for (int i = 0; i < n; i++) {
+    for (uint8_t i = 0; i < n; i++) {
       drawAccount(g_accounts[i], y);
+      y += 64;
+    }
+    for (uint8_t i = 0; i < n; i++) g_drawnAccounts[i] = g_accounts[i];
+    g_drawnShown = n;
+    g_drawnReady = true;
+  } else {
+    int y = (n == 1) ? 112 : 82;
+    for (uint8_t i = 0; i < n; i++) {
+      const QuotaAccount& a = g_accounts[i];
+      const QuotaAccount& b = g_drawnAccounts[i];
+      if (a.pct != b.pct) drawQuotaPct(a.pct, y);
+      for (uint8_t j = 0; j < a.windowCount && j < 2; j++) {
+        int wy = y + 28 + (int)j * 17;
+        if (strcmp(a.windows[j].amount, b.windows[j].amount) != 0)
+          drawQuotaAmount(a.windows[j].amount, wy);
+        if (a.windows[j].pct != b.windows[j].pct)
+          drawQuotaBar(a.windows[j].pct, wy);
+      }
+      g_drawnAccounts[i] = a;
       y += 64;
     }
   }
@@ -426,10 +539,10 @@ static const PluginDef* g_active = nullptr;
 static void pluginBothEnter() {
   tft.fillScreen(C_BG);
   drawClockOrPlaceholder(true);
-  renderQuotaArea();
+  renderQuotaArea(true);
 }
 static void pluginBothTick(uint32_t) { clockTick(); }
-static void pluginBothQuota() { renderQuotaArea(); }
+static void pluginBothQuota() { renderQuotaArea(false); }
 
 static void pluginClipEnter();
 static void pluginClipTick(uint32_t);
@@ -558,7 +671,8 @@ static void wifiTick() {
       if (g_apMode) stopAP();
       g_nextFetchMs = 0;
       g_clipNextMs = 0;
-      if (g_screen == SCREEN_SETUP || g_screen == SCREEN_PLUGIN) activatePlugin(cfg.plugin);
+      if (g_screen == SCREEN_SETUP) activatePlugin(cfg.plugin);
+      else if (g_screen == SCREEN_PLUGIN) drawFooter();
     }
     return;
   }
