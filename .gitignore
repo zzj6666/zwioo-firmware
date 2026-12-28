@@ -4,16 +4,9 @@
 # Local secrets (WiFi password, magpie key, ...)
 include/secrets.h
 
-# Local debug artifacts
-monitor.log
-monitor.pid
-serial_monitor.py
-
-# Bridge runtime config (contains the CLIProxy management key)
-bridge/config.json
 __pycache__/
 *.pyc
 .DS_Store
-# Local runtime bridge (contains management key) and stock backup
+# Local CLIProxyAPI config backup (contains management key) and stock backup
 cliproxy-quota/
 fubotv-backup/

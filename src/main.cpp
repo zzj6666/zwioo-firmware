@@ -14,7 +14,7 @@
 #include "secrets.h"
 #include "web_page.h"
 
-#define FW_VERSION "1.5.6"
+#define FW_VERSION "1.5.7"
 
 TFT_eSPI tft = TFT_eSPI();
 ESP8266WebServer server(80);
@@ -120,10 +120,6 @@ static void loadConfig() {
 
 // ---------------------------------------------------------------- display
 static const int SCREEN_W = 240;
-static const int SCREEN_H = 240;
-static const int CLOCK_H = 74;
-static const int DIV_Y = 76;
-static const int FOOTER_Y = 214;
 
 enum ScreenMode { SCREEN_PLUGIN, SCREEN_SETUP, SCREEN_OTA };
 static ScreenMode g_screen = SCREEN_PLUGIN;
@@ -254,7 +250,6 @@ static bool parseQuota(const String& body) {
 }
 
 // ---------------------------------------------------------------- magpie quota UI
-static const uint8_t QUOTA_MAX_ACCOUNTS = 4;
 static uint8_t g_quotaPage = 0;
 static uint32_t g_quotaPageMs = 0;
 
@@ -617,11 +612,10 @@ static void pluginBothQuota() { renderMagpieScreen(); }
 
 static void pluginClipEnter();
 static void pluginClipTick(uint32_t);
-static void pluginClipQuota();
 
 static const PluginDef PLUGINS[] = {
   {"both", "Magpie Quota", pluginBothEnter, pluginBothTick, pluginBothQuota},
-  {"clip", "CLI Proxy",    pluginClipEnter, pluginClipTick, pluginClipQuota},
+  {"clip", "CLI Proxy",    pluginClipEnter, pluginClipTick, nullptr},
 };
 static const uint8_t PLUGIN_COUNT = sizeof(PLUGINS) / sizeof(PLUGINS[0]);
 
@@ -2028,8 +2022,6 @@ static void pluginClipTick(uint32_t ms) {
     g_clipPage = 0;
   }
 }
-static void pluginClipQuota() {}
-
 // ---------------------------------------------------------------- web
 static bool checkAuthSilent() {
   if (cfg.adminPass[0] == 0) return true;

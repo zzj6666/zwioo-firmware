@@ -39,7 +39,6 @@ include/web_page.h            ZWIOO 控制台网页（PROGMEM）
 include/fubotv_setup.h        TFT_eSPI / ST7789 引脚配置
 include/secrets.example.h     本地密钥模板
 platformio.ini                PlatformIO 工程配置
-bridge/                       旧版 NAS 桥接方案（当前固件已无需使用）
 ```
 
 ## 编译与烧录
@@ -117,14 +116,8 @@ bridge/                       旧版 NAS 桥接方案（当前固件已无需使
 
 Management Key 直接保存在设备 LittleFS 的 `/config.json` 中，只通过 HTTPS 发往配置的 CLIProxyAPI 地址。遇到 401/403 会退避 30 分钟，避免反复触发 IP 封禁。
 
-`bridge/` 目录是旧版 NAS 桥接服务，当前固件已经不需要它；如之前部署过 `cliproxy-quota` systemd 服务，可以执行：
-
-```bash
-systemctl disable --now cliproxy-quota
-```
-
 ## 注意
 
-- 不要提交 `include/secrets.h`、`cliproxy-quota/`、`bridge/config.json` 或任何真实密钥。
+- 不要提交 `include/secrets.h`、`cliproxy-quota/` 或任何真实密钥。
 - 设备直连 CLIProxyAPI 遇到 401/403 会退避 30 分钟，避免反复触发 IP 封禁。
 - 修改 WiFi 后设备会断开重连；连不上会自动开启 `ZWIOO-Setup` 热点。
