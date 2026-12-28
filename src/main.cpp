@@ -14,7 +14,7 @@
 #include "secrets.h"
 #include "web_page.h"
 
-#define FW_VERSION "1.5.5"
+#define FW_VERSION "1.5.6"
 
 TFT_eSPI tft = TFT_eSPI();
 ESP8266WebServer server(80);
@@ -313,7 +313,6 @@ static void drawMagpieClock(bool force) {
   char upd[8];
   magpieClockText(upd, sizeof(upd));
   if (!force && strcmp(upd, g_magClockTxt) == 0) return;
-  tft.fillRect(150, 2, SCREEN_W - 150, 28, C_BG);
   tft.setTextDatum(TR_DATUM);
   tft.setTextColor(C_TEXT, C_BG);
   tft.drawString(upd, SCREEN_W - 8, 4, 4);
@@ -377,19 +376,32 @@ static char g_magFootL[24] = "";
 static char g_magFootR[24] = "";
 static uint8_t g_magFootBars = 255;
 static bool g_magFootReady = false;
+static bool g_magFootConn = false;
+static int g_magFootRssi = 0;
+static uint32_t g_magFootCheckMs = 0;
 
 static void drawMagpieFooter(bool force) {
+  uint32_t now = millis();
+  if (!force && g_magFootReady && (uint32_t)(now - g_magFootCheckMs) < 5000UL) return;
+  g_magFootCheckMs = now;
+
   bool conn = WiFi.status() == WL_CONNECTED;
   int rssi = conn ? WiFi.RSSI() : -127;
+  int dispRssi = rssi;
+  if (!force && g_magFootReady && g_magFootConn == conn && conn &&
+      abs(rssi - g_magFootRssi) < 3) {
+    dispRssi = g_magFootRssi;
+  }
+
   uint8_t bars = 0;
-  if (rssi > -85) bars = 1;
-  if (rssi > -75) bars = 2;
-  if (rssi > -65) bars = 3;
-  if (rssi > -55) bars = 4;
+  if (dispRssi > -85) bars = 1;
+  if (dispRssi > -75) bars = 2;
+  if (dispRssi > -65) bars = 3;
+  if (dispRssi > -55) bars = 4;
 
   char left[20];
   if (g_apMode) snprintf(left, sizeof(left), "AP MODE");
-  else if (conn) snprintf(left, sizeof(left), "%d dBm", rssi);
+  else if (conn) snprintf(left, sizeof(left), "%d dBm", dispRssi);
   else snprintf(left, sizeof(left), "NO WIFI");
 
   char right[24];
@@ -403,22 +415,44 @@ static void drawMagpieFooter(bool force) {
     snprintf(right, sizeof(right), "EVERY %uM", (unsigned)((cfg.refreshSec + 30) / 60));
   }
 
-  if (!force && g_magFootReady && bars == g_magFootBars &&
-      strcmp(left, g_magFootL) == 0 && strcmp(right, g_magFootR) == 0) return;
-
-  if (!force) tft.fillRect(0, 222, SCREEN_W, 18, C_BG);
-  tft.fillRect(0, 221, SCREEN_W, 1, C_LINE);
-  drawSignalBars();
-  tft.setTextDatum(TL_DATUM);
-  tft.setTextColor(C_MUTED, C_BG);
-  tft.drawString(left, 32, 226, 1);
-  tft.setTextDatum(TR_DATUM);
-  tft.drawString(right, SCREEN_W - 8, 226, 1);
-  tft.setTextDatum(TL_DATUM);
+  if (force) {
+    tft.fillRect(0, 221, SCREEN_W, 1, C_LINE);
+    drawSignalBars();
+    tft.setTextDatum(TL_DATUM);
+    tft.setTextColor(C_MUTED, C_BG);
+    tft.drawString(left, 32, 226, 1);
+    tft.setTextDatum(TR_DATUM);
+    tft.drawString(right, SCREEN_W - 8, 226, 1);
+    tft.setTextDatum(TL_DATUM);
+  } else {
+    bool barsChanged = !g_magFootReady || bars != g_magFootBars;
+    bool leftChanged = !g_magFootReady || strcmp(left, g_magFootL) != 0;
+    bool rightChanged = !g_magFootReady || strcmp(right, g_magFootR) != 0;
+    if (barsChanged) {
+      tft.fillRect(0, 222, 30, 18, C_BG);
+      drawSignalBars();
+    }
+    if (leftChanged) {
+      tft.fillRect(30, 222, 112, 18, C_BG);
+      tft.setTextDatum(TL_DATUM);
+      tft.setTextColor(C_MUTED, C_BG);
+      tft.drawString(left, 32, 226, 1);
+      tft.setTextDatum(TL_DATUM);
+    }
+    if (rightChanged) {
+      tft.fillRect(140, 222, SCREEN_W - 140, 18, C_BG);
+      tft.setTextDatum(TR_DATUM);
+      tft.setTextColor(C_MUTED, C_BG);
+      tft.drawString(right, SCREEN_W - 8, 226, 1);
+      tft.setTextDatum(TL_DATUM);
+    }
+  }
 
   copyStr(g_magFootL, sizeof(g_magFootL), left);
   copyStr(g_magFootR, sizeof(g_magFootR), right);
   g_magFootBars = bars;
+  g_magFootConn = conn;
+  g_magFootRssi = dispRssi;
   g_magFootReady = true;
 }
 
@@ -1751,7 +1785,6 @@ static void clipClockText(char* out, size_t cap) {
 }
 
 static void drawClipClock() {
-  tft.fillRect(150, 2, SCREEN_W - 150, 28, C_BG);
   char upd[8];
   clipClockText(upd, sizeof(upd));
   tft.setTextDatum(TR_DATUM);
