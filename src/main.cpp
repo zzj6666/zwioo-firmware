@@ -14,7 +14,7 @@
 #include "secrets.h"
 #include "web_page.h"
 
-#define FW_VERSION "1.5.2"
+#define FW_VERSION "1.5.3"
 
 TFT_eSPI tft = TFT_eSPI();
 ESP8266WebServer server(80);
@@ -362,9 +362,6 @@ static void drawMagpieHeader(bool force) {
   tft.setTextDatum(TL_DATUM);
   tft.setTextColor(C_GREEN, C_BG);
   tft.drawString("MAGPIE", 22, 1, 4);
-  int titleEnd = 22 + tft.textWidth("MAGPIE", 4) + 4;
-  tft.setTextColor(C_TEXT, C_BG);
-  tft.drawString("QUOTA", titleEnd, 13, 2);
 
   drawMagpieClock(true);
 
@@ -494,31 +491,23 @@ static void drawMagpieName(const QuotaAccount& a, int x, int nameY, int maxW,
 }
 
 static void drawMagpieAccount(const QuotaAccount& a, int y, uint8_t layout) {
-  int h = layout == 0 ? 86 : (layout == 1 ? 56 : 168);
+  int h = layout == 0 ? 86 : (layout == 1 ? 56 : 170);
   uint16_t accent = pctColor(a.pct);
   tft.fillRoundRect(4, y, SCREEN_W - 8, h, 10, C_PANEL);
   int accentInset = layout == 1 ? 10 : 14;
   tft.fillRoundRect(4, y + accentInset, 4, h - accentInset * 2, 2, accent);
 
-  if (layout == 2) {
-    drawMagpieName(a, 14, y + 12, SCREEN_W - 28, 4, y + 44, 16, 110);
-  } else if (layout == 1) {
-    drawMagpieName(a, 14, y + 8, 118, 2, y + 26, 12, 108);
-  } else {
-    drawMagpieName(a, 14, y + 11, 104, 2, y + 30, 13, 100);
-  }
-
-  int cx1, cx2, cy, r, ir, amtY, maxW;
+  int cx1, cx2, cy, r, ir, maxW;
   uint8_t font;
   if (layout == 2) {
-    r = 38; ir = 30; cy = y + 112; font = 4;
-    cx1 = 80; cx2 = 160; amtY = y + 153; maxW = 76;
+    drawMagpieName(a, 14, y + 12, SCREEN_W - 28, 4, y + 44, 16, 110);
+    cx1 = 76; cx2 = 164; cy = y + 113; r = 39; ir = 33; maxW = 86; font = 4;
   } else if (layout == 1) {
-    r = 16; ir = 11; cy = y + 27; font = 1;
-    cx1 = 158; cx2 = 207; amtY = y + 44; maxW = 44;
+    drawMagpieName(a, 14, y + 8, 118, 2, y + 26, 12, 108);
+    cx1 = 158; cx2 = 207; cy = y + 29; r = 17; ir = 12; maxW = 44; font = 1;
   } else {
-    r = 24; ir = 17; cy = y + 47; font = 2;
-    cx1 = 151; cx2 = 207; amtY = y + 73; maxW = 54;
+    drawMagpieName(a, 14, y + 11, 104, 2, y + 30, 13, 90);
+    cx1 = 151; cx2 = 207; cy = y + 47; r = 26; ir = 20; maxW = 54; font = 2;
   }
 
   for (uint8_t i = 0; i < a.windowCount && i < 2; i++) {
@@ -529,13 +518,6 @@ static void drawMagpieAccount(const QuotaAccount& a, int y, uint8_t layout) {
     tft.setTextColor(C_MUTED, C_PANEL);
     tft.drawString(label, cx, cy - r - 10, 1);
     drawClipRing(cx, cy, r, ir, a.windows[i].pct, font);
-    if (a.windows[i].amount[0]) {
-      char amount[20];
-      copyFit(amount, sizeof(amount), a.windows[i].amount, maxW, 1);
-      tft.setTextDatum(TC_DATUM);
-      tft.setTextColor(C_MUTED, C_PANEL);
-      tft.drawString(amount, cx, amtY, 1);
-    }
   }
   tft.setTextDatum(TL_DATUM);
 }
@@ -557,7 +539,7 @@ static void renderMagpieScreen() {
     uint8_t n = g_accountCount - start;
     if (n > 3) n = 3;
     if (n == 1) {
-      drawMagpieAccount(g_accounts[start], 46, 2);
+      drawMagpieAccount(g_accounts[start], 44, 2);
     } else if (n == 2) {
       drawMagpieAccount(g_accounts[start], 42, 0);
       drawMagpieAccount(g_accounts[start + 1], 132, 0);
