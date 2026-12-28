@@ -14,7 +14,7 @@
 #include "secrets.h"
 #include "web_page.h"
 
-#define FW_VERSION "1.5.4"
+#define FW_VERSION "1.5.5"
 
 TFT_eSPI tft = TFT_eSPI();
 ESP8266WebServer server(80);
@@ -313,13 +313,10 @@ static void drawMagpieClock(bool force) {
   char upd[8];
   magpieClockText(upd, sizeof(upd));
   if (!force && strcmp(upd, g_magClockTxt) == 0) return;
-  tft.fillRect(170, 2, SCREEN_W - 170, 28, C_BG);
-  tft.drawCircle(182, 17, 6, C_MUTED);
-  tft.drawLine(182, 17, 182, 13, C_MUTED);
-  tft.drawLine(182, 17, 185, 18, C_MUTED);
+  tft.fillRect(150, 2, SCREEN_W - 150, 28, C_BG);
   tft.setTextDatum(TR_DATUM);
-  tft.setTextColor(C_MUTED, C_BG);
-  tft.drawString(upd, SCREEN_W - 8, 8, 2);
+  tft.setTextColor(C_TEXT, C_BG);
+  tft.drawString(upd, SCREEN_W - 8, 4, 4);
   tft.setTextDatum(TL_DATUM);
   copyStr(g_magClockTxt, sizeof(g_magClockTxt), upd);
 }
@@ -1754,15 +1751,12 @@ static void clipClockText(char* out, size_t cap) {
 }
 
 static void drawClipClock() {
-  tft.fillRect(170, 2, SCREEN_W - 170, 28, C_BG);
+  tft.fillRect(150, 2, SCREEN_W - 150, 28, C_BG);
   char upd[8];
   clipClockText(upd, sizeof(upd));
-  tft.drawCircle(182, 17, 6, C_MUTED);
-  tft.drawLine(182, 17, 182, 13, C_MUTED);
-  tft.drawLine(182, 17, 185, 18, C_MUTED);
   tft.setTextDatum(TR_DATUM);
-  tft.setTextColor(C_MUTED, C_BG);
-  tft.drawString(upd, SCREEN_W - 8, 8, 2);
+  tft.setTextColor(C_TEXT, C_BG);
+  tft.drawString(upd, SCREEN_W - 8, 4, 4);
   tft.setTextDatum(TL_DATUM);
 }
 
