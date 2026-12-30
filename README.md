@@ -1,6 +1,6 @@
 # ZWIOO
 
-ZWIOO 是给 240×240 小电视（ESP8266EX + ST7789）做的自定义固件，带 ZWIOO 网页控制台、OTA 升级、Magpie 额度和 CLI Proxy 多服务额度显示。当前固件版本：**v1.5.7**。
+ZWIOO 是给 240×240 小电视（ESP8266EX + ST7789）做的自定义固件，带 ZWIOO 网页控制台、OTA 升级、Magpie 额度和 CLI Proxy 多服务额度显示。当前固件版本：**v1.5.8**。
 
 ## 功能
 
@@ -11,13 +11,13 @@ ZWIOO 是给 240×240 小电视（ESP8266EX + ST7789）做的自定义固件，�
 - **Magpie Quota**
   - 显示 magpie 额度，支持 HTTP / HTTPS
   - 与 CLI Proxy 一致的卡片 / 圆环界面：顶部状态、更新时间、账号与最低额度摘要，底部 WiFi 信号格和刷新周期
-  - 最多读取 4 个账号，每页显示 3 张卡片；超过 3 个账号时每 8 秒自动轮播
+  - 最多读取 4 个账号，多个账号全部同时显示，不轮播
   - 数据未变化时不会重画屏幕，避免刷新闪烁
 - **CLI Proxy**
   - 设备直连 CLIProxyAPI 的 v8 management API（HTTPS）
   - 支持 Codex、Claude、Gemini CLI、Antigravity、Kimi / Kimi AI、OpenCode Go、Grok / xAI、Copilot
   - 其他带标准 QuotaProvider 插件的服务自动回退到 `/v0/management/quota/fetch`
-  - 最多读取 6 个账号，每页显示 3 张卡片；超过 3 个账号时每 8 秒自动轮播
+  - 最多读取 6 个账号，多个账号全部同时显示，不轮播
   - 每个账号最多显示两个额度窗口
 
 ### ZWIOO 控制台
