@@ -14,7 +14,7 @@
 #include "secrets.h"
 #include "web_page.h"
 
-#define FW_VERSION "1.5.8"
+#define FW_VERSION "1.5.9"
 
 TFT_eSPI tft = TFT_eSPI();
 ESP8266WebServer server(80);
@@ -1923,21 +1923,21 @@ static void drawClipRing(int cx, int cy, int r, int ir, uint8_t pct, uint8_t fon
 }
 
 static void drawClipName(const ClipAccount& a, int x, int nameY, int maxW,
-                         uint8_t font, int pillY, int pillH) {
-  char name[20];
-  copyStr(name, sizeof(name), a.name);
-  while (name[0] && tft.textWidth(name, font) > maxW) name[strlen(name) - 1] = 0;
+                         uint8_t font, int pillY, int pillH, int pillMaxW) {
+  char name[24];
+  copyFit(name, sizeof(name), a.name, maxW, font);
 
   tft.setTextDatum(TL_DATUM);
   tft.setTextColor(C_TEXT, C_PANEL);
   tft.drawString(name, x, nameY, font);
 
-  char plan[12];
-  copyStr(plan, sizeof(plan), a.plan);
-  for (size_t i = 0; plan[i]; i++) {
-    if (plan[i] >= 'a' && plan[i] <= 'z') plan[i] -= 32;
+  char rawPlan[24];
+  copyStr(rawPlan, sizeof(rawPlan), a.plan[0] ? a.plan : "CODEX");
+  for (size_t i = 0; rawPlan[i]; i++) {
+    if (rawPlan[i] >= 'a' && rawPlan[i] <= 'z') rawPlan[i] -= 32;
   }
-  if (!plan[0]) copyStr(plan, sizeof(plan), "CODEX");
+  char plan[24];
+  copyFit(plan, sizeof(plan), rawPlan, pillMaxW, 1);
 
   int pw = tft.textWidth(plan, 1) + 10;
   tft.fillRoundRect(x, pillY, pw, pillH, pillH / 2, C_LINE);
@@ -1946,18 +1946,18 @@ static void drawClipName(const ClipAccount& a, int x, int nameY, int maxW,
 }
 
 static void drawClipAccount(const ClipAccount& a, int y, uint8_t layout) {
-  int h = layout == 0 ? 86 : (layout == 1 ? 56 : 168);
+  int h = layout == 0 ? 86 : (layout == 1 ? 56 : 170);
   uint16_t accent = a.failed ? C_RED : pctColor(clipLowest(a));
   tft.fillRoundRect(4, y, SCREEN_W - 8, h, 10, C_PANEL);
   int accentInset = layout == 1 ? 10 : 14;
   tft.fillRoundRect(4, y + accentInset, 4, h - accentInset * 2, 2, accent);
 
   if (layout == 2) {
-    drawClipName(a, 14, y + 14, SCREEN_W - 28, 4, y + 48, 18);
+    drawClipName(a, 14, y + 12, SCREEN_W - 28, 4, y + 44, 16, 110);
   } else if (layout == 1) {
-    drawClipName(a, 14, y + 8, 118, 2, y + 26, 12);
+    drawClipName(a, 14, y + 8, 118, 2, y + 26, 12, 108);
   } else {
-    drawClipName(a, 14, y + 11, 104, 2, y + 30, 13);
+    drawClipName(a, 14, y + 11, 104, 2, y + 30, 13, 90);
   }
 
   if (a.failed) {
@@ -1969,24 +1969,26 @@ static void drawClipAccount(const ClipAccount& a, int y, uint8_t layout) {
     return;
   }
 
-  int cx1, cx2, cy, r, ir;
+  int cx1, cx2, cy, r, ir, maxW;
   uint8_t font;
   if (layout == 2) {
-    r = 38; ir = 30; cy = y + 110; font = 4;
-    cx1 = 80; cx2 = 160;
+    r = 42; ir = 37; cy = y + 116; font = 4;
+    cx1 = 72; cx2 = 168; maxW = 94;
   } else if (layout == 1) {
-    r = 18; ir = 13; cy = y + 28; font = 1;
-    cx1 = 158; cx2 = 207;
+    r = 18; ir = 13; cy = y + 29; font = 1;
+    cx1 = 158; cx2 = 207; maxW = 44;
   } else {
-    r = 26; ir = 19; cy = y + 47; font = 2;
-    cx1 = 151; cx2 = 207;
+    r = 26; ir = 21; cy = y + 47; font = 2;
+    cx1 = 151; cx2 = 207; maxW = 54;
   }
 
   for (uint8_t i = 0; i < a.windowCount && i < 2; i++) {
     int cx = i == 0 ? cx1 : cx2;
+    char label[20];
+    copyFit(label, sizeof(label), a.windows[i].label, maxW, 1);
     tft.setTextDatum(TC_DATUM);
     tft.setTextColor(C_MUTED, C_PANEL);
-    tft.drawString(a.windows[i].label, cx, cy - r - 10, 1);
+    tft.drawString(label, cx, cy - r - 10, 1);
     drawClipRing(cx, cy, r, ir, a.windows[i].remaining, font);
   }
 }
@@ -2032,7 +2034,7 @@ static void renderClipScreen() {
   } else {
     uint8_t n = g_clipCount;
     if (n == 1) {
-      drawClipAccount(g_clipAccounts[0], 46, 2);
+      drawClipAccount(g_clipAccounts[0], 44, 2);
     } else if (n == 2) {
       drawClipAccount(g_clipAccounts[0], 42, 0);
       drawClipAccount(g_clipAccounts[1], 132, 0);
