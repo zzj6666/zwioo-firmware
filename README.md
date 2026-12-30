@@ -1,6 +1,6 @@
 # ZWIOO
 
-ZWIOO 是给 240×240 小电视（ESP8266EX + ST7789）做的自定义固件，带 ZWIOO 网页控制台、OTA 升级、Magpie 额度和 CLI Proxy 多服务额度显示。当前固件版本：**v1.5.8**。
+ZWIOO 是给 240×240 小电视（ESP8266EX + ST7789）做的自定义固件，带 ZWIOO 网页控制台、OTA 升级、Magpie 额度和 CLI Proxy 多服务额度显示。当前固件版本：**v1.5.9**。
 
 ## 功能
 
