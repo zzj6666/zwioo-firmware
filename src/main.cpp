@@ -14,7 +14,7 @@
 #include "secrets.h"
 #include "web_page.h"
 
-#define FW_VERSION "1.5.9"
+#define FW_VERSION "1.6.0"
 
 TFT_eSPI tft = TFT_eSPI();
 ESP8266WebServer server(80);
@@ -125,7 +125,7 @@ enum ScreenMode { SCREEN_PLUGIN, SCREEN_SETUP, SCREEN_OTA };
 static ScreenMode g_screen = SCREEN_PLUGIN;
 static bool g_apMode = false;
 
-static uint16_t C_BG, C_PANEL, C_TEXT, C_MUTED, C_LINE, C_GREEN, C_AMBER, C_RED;
+static uint16_t C_BG, C_PANEL, C_TEXT, C_MUTED, C_LINE, C_GREEN, C_AMBER, C_RED, C_BLUE;
 
 static void initColors() {
   C_BG    = tft.color565(10, 14, 22);
@@ -136,6 +136,7 @@ static void initColors() {
   C_GREEN = tft.color565(64, 220, 130);
   C_AMBER = tft.color565(255, 190, 60);
   C_RED   = tft.color565(255, 92, 92);
+  C_BLUE  = tft.color565(90, 170, 255);
 }
 
 static uint16_t pctColor(uint8_t p) {
@@ -251,6 +252,7 @@ static bool parseQuota(const String& body) {
 
 // ---------------------------------------------------------------- magpie quota UI
 static void drawClipRing(int cx, int cy, int r, int ir, uint8_t pct, uint8_t font);
+static void drawAllFooter(bool force);
 
 static uint8_t magpieLowestPct() {
   uint8_t low = 100;
@@ -517,6 +519,10 @@ static void drawMagpieFooter(bool force) {
 static void drawFooter() {
   if (g_screen != SCREEN_PLUGIN) return;
   if (strcmp(cfg.plugin, "clip") == 0) return;
+  if (strcmp(cfg.plugin, "all") == 0) {
+    drawAllFooter(false);
+    return;
+  }
   drawMagpieFooter(false);
 }
 
@@ -668,10 +674,14 @@ static void pluginBothTick(uint32_t) {
 static void pluginBothQuota() { renderMagpieScreen(); }
 
 static void pluginClipEnter();
+static void pluginAllEnter();
+static void pluginAllTick(uint32_t);
+static void pluginAllQuota();
 
 static const PluginDef PLUGINS[] = {
   {"both", "Magpie Quota", pluginBothEnter, pluginBothTick, pluginBothQuota},
   {"clip", "CLI Proxy",    pluginClipEnter, nullptr, nullptr},
+  {"all",  "合并展示",      pluginAllEnter, pluginAllTick, pluginAllQuota},
 };
 static const uint8_t PLUGIN_COUNT = sizeof(PLUGINS) / sizeof(PLUGINS[0]);
 
@@ -2062,6 +2072,399 @@ static void pluginClipEnter() {
   renderClipScreen();
 }
 
+// ---------------------------------------------------------------- merged quota UI
+static uint8_t allLowestPct() {
+  uint8_t low = 100;
+  bool any = false;
+  if (g_quotaValid) {
+    for (uint8_t i = 0; i < g_accountCount; i++) {
+      if (g_accounts[i].pct < low) low = g_accounts[i].pct;
+      any = true;
+    }
+  }
+  if (g_clipValid) {
+    for (uint8_t i = 0; i < g_clipCount; i++) {
+      if (g_clipAccounts[i].failed || g_clipAccounts[i].windowCount == 0) continue;
+      uint8_t l = clipLowest(g_clipAccounts[i]);
+      if (l < low) low = l;
+      any = true;
+    }
+  }
+  return any ? low : 0;
+}
+
+static uint16_t allStatusColor() {
+  uint16_t m = magpieStatusColor();
+  uint16_t c = clipStatusColor();
+  if (m == C_RED || c == C_RED) return C_RED;
+  if (m == C_AMBER || c == C_AMBER) return C_AMBER;
+  return C_GREEN;
+}
+
+static void allMagpieStatusText(char* out, size_t cap) {
+  if (g_quotaValid && g_accountCount > 0) {
+    snprintf(out, cap, "%u", (unsigned)g_accountCount);
+    return;
+  }
+  if (g_apMode || WiFi.status() != WL_CONNECTED) copyStr(out, cap, "OFFLINE");
+  else if (g_lastHttpCode == 401 || g_lastHttpCode == 403) copyStr(out, cap, "AUTH");
+  else if (g_lastHttpCode > 0) snprintf(out, cap, "HTTP %d", g_lastHttpCode);
+  else copyStr(out, cap, "WAIT");
+}
+
+static void allClipStatusText(char* out, size_t cap) {
+  if (g_clipValid && g_clipCount > 0) {
+    snprintf(out, cap, "%u", (unsigned)g_clipCount);
+    return;
+  }
+  switch (g_clipError) {
+    case CLIP_NO_KEY: copyStr(out, cap, "NO KEY"); break;
+    case CLIP_NET:    copyStr(out, cap, "OFFLINE"); break;
+    case CLIP_AUTH:   copyStr(out, cap, "AUTH"); break;
+    case CLIP_DATA:   copyStr(out, cap, "NO DATA"); break;
+    default:          copyStr(out, cap, "WAIT"); break;
+  }
+}
+
+static void allSubtitle(char* out, size_t cap, uint16_t& color) {
+  char m[16], c[16];
+  allMagpieStatusText(m, sizeof(m));
+  allClipStatusText(c, sizeof(c));
+  bool mOk = g_quotaValid && g_accountCount > 0;
+  bool cOk = g_clipValid && g_clipCount > 0;
+  if (mOk && cOk) {
+    snprintf(out, cap, "MAGPIE %s | CLI %s | LOW %u%%", m, c, (unsigned)allLowestPct());
+    uint16_t mc = magpieStatusColor();
+    uint16_t cc = clipStatusColor();
+    if (mc == C_RED || cc == C_RED) color = C_RED;
+    else if (mc == C_AMBER || cc == C_AMBER) color = C_AMBER;
+    else color = C_MUTED;
+  } else {
+    snprintf(out, cap, "MAGPIE %s | CLI %s", m, c);
+    uint16_t mc = magpieStatusColor();
+    uint16_t cc = clipStatusColor();
+    if (mc == C_RED || cc == C_RED) color = C_RED;
+    else if (mc == C_AMBER || cc == C_AMBER) color = C_AMBER;
+    else color = C_MUTED;
+  }
+}
+
+static void allClockText(char* out, size_t cap) {
+  time_t latest = g_lastFetchEpoch > g_clipLastEpoch ? g_lastFetchEpoch : g_clipLastEpoch;
+  if (latest > 0) {
+    struct tm t;
+    localtime_r(&latest, &t);
+    snprintf(out, cap, "%02d:%02d", t.tm_hour, t.tm_min);
+  } else {
+    snprintf(out, cap, "--:--");
+  }
+}
+
+static char g_allClockTxt[8] = "";
+
+static void drawAllClock(bool force) {
+  char upd[8];
+  allClockText(upd, sizeof(upd));
+  if (!force && strcmp(upd, g_allClockTxt) == 0) return;
+  tft.setTextDatum(TR_DATUM);
+  tft.setTextColor(C_TEXT, C_BG);
+  tft.drawString(upd, SCREEN_W - 8, 4, 4);
+  tft.setTextDatum(TL_DATUM);
+  copyStr(g_allClockTxt, sizeof(g_allClockTxt), upd);
+}
+
+static char g_allSubCache[64] = "";
+static uint16_t g_allSubColor = 0;
+static uint16_t g_allDotColor = 0;
+static bool g_allHeadReady = false;
+
+static void drawAllHeader(bool force) {
+  char sub[64];
+  uint16_t subColor = C_MUTED;
+  allSubtitle(sub, sizeof(sub), subColor);
+  uint16_t dotColor = allStatusColor();
+
+  if (!force && g_allHeadReady && dotColor == g_allDotColor &&
+      subColor == g_allSubColor && strcmp(sub, g_allSubCache) == 0) {
+    drawAllClock(false);
+    return;
+  }
+
+  tft.fillRect(0, 0, SCREEN_W, 40, C_BG);
+  tft.fillCircle(11, 16, 4, dotColor);
+
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(C_GREEN, C_BG);
+  tft.drawString("ALL ", 22, 1, 4);
+  tft.setTextColor(C_TEXT, C_BG);
+  tft.drawString("QUOTA", 22 + tft.textWidth("ALL ", 4), 1, 4);
+
+  drawAllClock(true);
+
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(subColor, C_BG);
+  tft.drawString(sub, 22, 29, 1);
+  tft.drawFastHLine(0, 40, SCREEN_W, C_LINE);
+
+  copyStr(g_allSubCache, sizeof(g_allSubCache), sub);
+  g_allSubColor = subColor;
+  g_allDotColor = dotColor;
+  g_allHeadReady = true;
+}
+
+static char g_allFootL[24] = "";
+static char g_allFootR[24] = "";
+static uint8_t g_allFootBars = 255;
+static bool g_allFootReady = false;
+static bool g_allFootConn = false;
+static int g_allFootRssi = 0;
+static uint32_t g_allFootCheckMs = 0;
+
+static void drawAllFooter(bool force) {
+  uint32_t now = millis();
+  if (!force && g_allFootReady && (uint32_t)(now - g_allFootCheckMs) < 5000UL) return;
+  g_allFootCheckMs = now;
+
+  bool conn = WiFi.status() == WL_CONNECTED;
+  int rssi = conn ? WiFi.RSSI() : -127;
+  int dispRssi = rssi;
+  if (!force && g_allFootReady && g_allFootConn == conn && conn &&
+      abs(rssi - g_allFootRssi) < 3) {
+    dispRssi = g_allFootRssi;
+  }
+
+  uint8_t bars = 0;
+  if (dispRssi > -85) bars = 1;
+  if (dispRssi > -75) bars = 2;
+  if (dispRssi > -65) bars = 3;
+  if (dispRssi > -55) bars = 4;
+
+  char left[20];
+  if (g_apMode) snprintf(left, sizeof(left), "AP MODE");
+  else if (conn) snprintf(left, sizeof(left), "%d dBm", dispRssi);
+  else snprintf(left, sizeof(left), "NO WIFI");
+
+  char right[24];
+  uint8_t m = (cfg.refreshSec + 30) / 60;
+  uint8_t c = (cfg.clipRefreshSec + 30) / 60;
+  if (m == c) snprintf(right, sizeof(right), "EVERY %uM", (unsigned)m);
+  else snprintf(right, sizeof(right), "M%uM C%uM", (unsigned)m, (unsigned)c);
+
+  if (force) {
+    tft.fillRect(0, 221, SCREEN_W, 1, C_LINE);
+    drawSignalBars();
+    tft.setTextDatum(TL_DATUM);
+    tft.setTextColor(C_MUTED, C_BG);
+    tft.drawString(left, 32, 226, 1);
+    tft.setTextDatum(TR_DATUM);
+    tft.drawString(right, SCREEN_W - 8, 226, 1);
+    tft.setTextDatum(TL_DATUM);
+  } else {
+    bool barsChanged = !g_allFootReady || bars != g_allFootBars;
+    bool leftChanged = !g_allFootReady || strcmp(left, g_allFootL) != 0;
+    bool rightChanged = !g_allFootReady || strcmp(right, g_allFootR) != 0;
+    if (barsChanged) {
+      tft.fillRect(0, 222, 30, 18, C_BG);
+      drawSignalBars();
+    }
+    if (leftChanged) {
+      tft.fillRect(30, 222, 112, 18, C_BG);
+      tft.setTextDatum(TL_DATUM);
+      tft.setTextColor(C_MUTED, C_BG);
+      tft.drawString(left, 32, 226, 1);
+      tft.setTextDatum(TL_DATUM);
+    }
+    if (rightChanged) {
+      tft.fillRect(140, 222, SCREEN_W - 140, 18, C_BG);
+      tft.setTextDatum(TR_DATUM);
+      tft.setTextColor(C_MUTED, C_BG);
+      tft.drawString(right, SCREEN_W - 8, 226, 1);
+      tft.setTextDatum(TL_DATUM);
+    }
+  }
+
+  copyStr(g_allFootL, sizeof(g_allFootL), left);
+  copyStr(g_allFootR, sizeof(g_allFootR), right);
+  g_allFootBars = bars;
+  g_allFootConn = conn;
+  g_allFootRssi = dispRssi;
+  g_allFootReady = true;
+}
+
+static void drawMergedRow(char service, const char* name, const char* plan, uint16_t serviceColor,
+                          uint16_t accent, bool failed, const char* l1, uint8_t p1,
+                          const char* l2, uint8_t p2, uint8_t wc, int y, int h) {
+  int rad = h >= 28 ? 8 : (h >= 20 ? 5 : 3);
+  tft.fillRoundRect(4, y, SCREEN_W - 8, h, rad, C_PANEL);
+  int inset = h >= 32 ? 8 : (h >= 20 ? 4 : 2);
+  tft.fillRoundRect(4, y + inset, 3, h - inset * 2, 1, failed ? C_RED : accent);
+
+  bool twoLine = h >= 32;
+  bool mid = h >= 20;
+  uint8_t nameFont = h >= 24 ? 2 : 1;
+  char svc[2] = {service, 0};
+  int badgeX = nameFont == 2 ? 9 : 10;
+  int nameX = nameFont == 2 ? 22 : 18;
+  int nameMaxW = mid ? 100 : 86;
+
+  int nameY;
+  int pillY = 0;
+  if (twoLine) {
+    int leftTop = y + (h - 30) / 2;
+    nameY = leftTop;
+    pillY = leftTop + 18;
+  } else if (nameFont == 2) {
+    nameY = y + (h - 16) / 2;
+  } else {
+    nameY = y + (h - 8) / 2;
+  }
+
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(serviceColor, C_PANEL);
+  tft.drawString(svc, badgeX, nameY, nameFont);
+
+  char nm[24];
+  copyFitEllipsis(nm, sizeof(nm), name && name[0] ? name : "acct", nameMaxW, nameFont);
+  tft.setTextColor(C_TEXT, C_PANEL);
+  tft.drawString(nm, nameX, nameY, nameFont);
+
+  if (twoLine) {
+    char rawPlan[24];
+    copyStr(rawPlan, sizeof(rawPlan), plan && plan[0] ? plan : (service == 'M' ? "MAGPIE" : "CODEX"));
+    for (size_t i = 0; rawPlan[i]; i++) {
+      if (rawPlan[i] >= 'a' && rawPlan[i] <= 'z') rawPlan[i] -= 32;
+    }
+    char pl[24];
+    copyFit(pl, sizeof(pl), rawPlan, 82, 1);
+    int pw = tft.textWidth(pl, 1) + 10;
+    tft.fillRoundRect(nameX, pillY, pw, 12, 6, C_LINE);
+    tft.setTextColor(C_MUTED, C_LINE);
+    tft.drawString(pl, nameX + 5, pillY + 2, 1);
+  }
+
+  if (failed) {
+    tft.setTextDatum(TR_DATUM);
+    tft.setTextColor(C_RED, C_PANEL);
+    tft.drawString("READ FAILED", SCREEN_W - 10, y + (h - 8) / 2, 1);
+    tft.setTextDatum(TL_DATUM);
+    return;
+  }
+
+  const char* labels[2] = {l1 ? l1 : "", l2 ? l2 : ""};
+  uint8_t pcts[2] = {p1, p2};
+
+  if (mid) {
+    int cx[2] = {151, 204};
+    uint8_t pfont = h >= 30 ? 2 : 1;
+    int ph = pfont == 2 ? 16 : 8;
+    int total = 8 + 2 + ph;
+    int top = y + (h - total) / 2;
+    for (uint8_t i = 0; i < wc && i < 2; i++) {
+      char lab[20];
+      copyFitEllipsis(lab, sizeof(lab), labels[i], 48, 1);
+      tft.setTextDatum(TC_DATUM);
+      tft.setTextColor(C_MUTED, C_PANEL);
+      tft.drawString(lab, cx[i], top, 1);
+      char pctTxt[8];
+      snprintf(pctTxt, sizeof(pctTxt), "%u%%", (unsigned)pcts[i]);
+      tft.setTextColor(pctColor(pcts[i]), C_PANEL);
+      tft.drawString(pctTxt, cx[i], top + 10, pfont);
+    }
+  } else {
+    int ty = y + (h - 8) / 2;
+    int colX[2] = {108, 172};
+    for (uint8_t i = 0; i < wc && i < 2; i++) {
+      char pctTxt[8];
+      snprintf(pctTxt, sizeof(pctTxt), "%u%%", (unsigned)pcts[i]);
+      int pctW = tft.textWidth(pctTxt, 1);
+      char lab[16];
+      copyFitEllipsis(lab, sizeof(lab), labels[i], 60 - pctW - 3, 1);
+      tft.setTextDatum(TL_DATUM);
+      tft.setTextColor(C_MUTED, C_PANEL);
+      tft.drawString(lab, colX[i], ty, 1);
+      tft.setTextDatum(TR_DATUM);
+      tft.setTextColor(pctColor(pcts[i]), C_PANEL);
+      tft.drawString(pctTxt, colX[i] + 60, ty, 1);
+    }
+  }
+  tft.setTextDatum(TL_DATUM);
+}
+
+static void drawAllEmpty() {
+  tft.drawArc(120, 112, 32, 28, 0, 360, C_LINE, C_BG, true);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(C_AMBER, C_BG);
+  tft.drawString("!", 120, 110, 4);
+
+  tft.setTextColor(C_TEXT, C_BG);
+  tft.drawString("WAITING FOR QUOTA", 120, 170, 2);
+
+  char line[44];
+  char m[16], c[16];
+  allMagpieStatusText(m, sizeof(m));
+  allClipStatusText(c, sizeof(c));
+  snprintf(line, sizeof(line), "MAGPIE: %s", m);
+  tft.setTextColor(magpieStatusColor(), C_BG);
+  tft.drawString(line, 120, 190, 1);
+  snprintf(line, sizeof(line), "CLI: %s", c);
+  tft.setTextColor(clipStatusColor(), C_BG);
+  tft.drawString(line, 120, 204, 1);
+  tft.setTextDatum(TL_DATUM);
+}
+
+static void renderAllScreen() {
+  tft.fillScreen(C_BG);
+  g_allHeadReady = false;
+  g_allFootReady = false;
+  g_allClockTxt[0] = 0;
+  drawAllHeader(true);
+
+  uint8_t mCount = (g_quotaValid && g_accountCount > 0) ? g_accountCount : 0;
+  uint8_t cCount = (g_clipValid && g_clipCount > 0) ? g_clipCount : 0;
+  uint8_t total = mCount + cCount;
+  if (total == 0) {
+    drawAllEmpty();
+  } else {
+    int gap = total >= 7 ? 2 : 4;
+    int rawH = (176 - gap * ((int)total - 1)) / (int)total;
+    int h = rawH > 64 ? 64 : rawH;
+    if (h < 12) h = 12;
+    int blockH = h * (int)total + gap * ((int)total - 1);
+    int y = 42 + (176 - blockH) / 2;
+    for (uint8_t i = 0; i < mCount; i++) {
+      const QuotaAccount& a = g_accounts[i];
+      drawMergedRow('M', a.name[0] ? a.name : a.provider, a.plan, C_GREEN, pctColor(a.pct), false,
+                    a.windowCount > 0 ? a.windows[0].label : "", a.windowCount > 0 ? a.windows[0].pct : 0,
+                    a.windowCount > 1 ? a.windows[1].label : "", a.windowCount > 1 ? a.windows[1].pct : 0,
+                    a.windowCount, y, h);
+      y += h + gap;
+    }
+    for (uint8_t i = 0; i < cCount; i++) {
+      const ClipAccount& a = g_clipAccounts[i];
+      uint8_t low = a.failed ? 0 : clipLowest(a);
+      drawMergedRow('C', a.name, a.plan, C_BLUE, pctColor(low), a.failed,
+                    a.windowCount > 0 ? a.windows[0].label : "", a.windowCount > 0 ? a.windows[0].remaining : 0,
+                    a.windowCount > 1 ? a.windows[1].label : "", a.windowCount > 1 ? a.windows[1].remaining : 0,
+                    a.windowCount, y, h);
+      y += h + gap;
+    }
+  }
+  drawAllFooter(true);
+}
+
+static void pluginAllEnter() {
+  renderAllScreen();
+}
+
+static void pluginAllTick(uint32_t) {
+  drawAllHeader(false);
+  drawAllFooter(false);
+}
+
+static void pluginAllQuota() {
+  renderAllScreen();
+}
+
 // ---------------------------------------------------------------- web
 static bool checkAuthSilent() {
   if (cfg.adminPass[0] == 0) return true;
@@ -2284,6 +2687,7 @@ static void handlePostConfig() {
     g_clipError = CLIP_OK;
     g_clipErrMsg[0] = 0;
     if (g_active && strcmp(g_active->id, "clip") == 0) renderClipScreen();
+    else if (g_active && strcmp(g_active->id, "all") == 0) renderAllScreen();
   }
   if (wifiChanged) g_wifiReconnectAt = millis() + 400;
 
@@ -2407,13 +2811,15 @@ static void servicesTick() {
 
   if (WiFi.status() == WL_CONNECTED && (int32_t)(ms - g_clipNextMs) >= 0) {
     bool onClip = (g_screen == SCREEN_PLUGIN && g_active && strcmp(g_active->id, "clip") == 0);
+    bool onAll = (g_screen == SCREEN_PLUGIN && g_active && strcmp(g_active->id, "all") == 0);
+    bool watchClip = onClip || onAll;
     static ClipAccount oldAcc[CLIP_MAX_ACCOUNTS];
     uint8_t oldCount = g_clipCount;
     bool oldValid = g_clipValid;
     uint8_t oldError = g_clipError;
     static char oldMsg[40];
     time_t oldEpoch = g_clipLastEpoch;
-    if (onClip) {
+    if (watchClip) {
       memcpy(oldAcc, g_clipAccounts, sizeof(oldAcc));
       memcpy(oldMsg, g_clipErrMsg, sizeof(oldMsg));
     }
@@ -2421,12 +2827,17 @@ static void servicesTick() {
     uint32_t waitMs = g_clipValid ? (uint32_t)cfg.clipRefreshSec * 1000UL
                                   : (g_clipError == CLIP_AUTH ? 1800000UL : 30000UL);
     g_clipNextMs = ms + waitMs;
-    if (onClip) {
+    if (watchClip) {
       bool changed = oldValid != g_clipValid || oldCount != g_clipCount ||
                      oldError != g_clipError || strcmp(oldMsg, g_clipErrMsg) != 0 ||
                      (g_clipValid && memcmp(oldAcc, g_clipAccounts, sizeof(ClipAccount) * g_clipCount) != 0);
-      if (changed) renderClipScreen();
-      else if (!sameClockMinute(oldEpoch, g_clipLastEpoch)) drawClipClock();
+      if (changed) {
+        if (onClip) renderClipScreen();
+        else renderAllScreen();
+      } else if (!sameClockMinute(oldEpoch, g_clipLastEpoch)) {
+        if (onClip) drawClipClock();
+        else drawAllHeader(false);
+      }
     }
   }
 }
